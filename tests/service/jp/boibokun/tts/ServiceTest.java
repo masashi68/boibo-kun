@@ -23,6 +23,10 @@ import java.util.List;
  * 上スクロール20秒→下へ戻っても読み直さない、一覧→最初のトークで
  * 過去分を読まない、再生終了通知前にスキャンが走っても待機返信が
  * 消えない（currentAutoBlock ガード）。
+ * さらに: 「戻る」ボタン（contentDescriptionのみ）がトーク名より上に
+ * あるヘッダーで一覧→トーク→一覧→別トークの過去分を読まない、
+ * 「LINE本文を診断に残す」オフ時に別アプリ画面でLINE発言を再生しても
+ * 本文が診断に残らない、「スキャン実行」「既読のみ」の診断間引き。
  */
 public class ServiceTest {
     static final String LINE = "jp.naver.line.android";
@@ -81,6 +85,27 @@ public class ServiceTest {
         return n;
     }
 
+    /** contentDescription のみ（getText() は空）のノード。 */
+    static AccessibilityNodeInfo descNode(String pkg, String desc,
+                                          int l, int t, int r, int b) {
+        AccessibilityNodeInfo n = node(pkg, "", l, t, r, b);
+        n.desc = desc;
+        return n;
+    }
+
+    static String diagLog() {
+        return SharedPreferences.get("auto_diag").getString("log", "");
+    }
+
+    static int countOccurrences(String haystack, String needle) {
+        int count = 0;
+        for (int i = haystack.indexOf(needle); i >= 0;
+             i = haystack.indexOf(needle, i + needle.length())) {
+            count++;
+        }
+        return count;
+    }
+
     /** LINEトーク画面。msgs は {本文, own?1:0} の並び。 */
     static void lineScreen(String title, String[][] msgs) {
         AccessibilityNodeInfo root = node(LINE, "", 0, 0, 1080, 2400);
@@ -88,6 +113,33 @@ public class ServiceTest {
             root.children.add(node(LINE, title, 150, 70, 700, 150));
         }
         // 新着が画面下部に来る実画面に合わせ、下端に寄せて並べる
+        int top = Math.max(320, 2100 - msgs.length * 170);
+        for (String[] m : msgs) {
+            boolean own = "1".equals(m[1]);
+            root.children.add(own
+                    ? node(LINE, m[0], 450, top, 1040, top + 110)
+                    : node(LINE, m[0], 160, top, 820, top + 110));
+            top += 170;
+        }
+        AccessibilityService.root = root;
+        event(LINE);
+    }
+
+    /**
+     * 実機のLINEトーク画面再現: トーク名より上・同高以上の「戻る」ボタン
+     * （contentDescriptionのみ）、検索・その他の説明文ボタン、数字だけの
+     * 未読バッジがヘッダーにある。
+     */
+    static void lineScreenWithBack(String title, String[][] msgs) {
+        AccessibilityNodeInfo root = node(LINE, "", 0, 0, 1080, 2400);
+        root.children.add(descNode(LINE, "戻る", 20, 60, 140, 160));
+        AccessibilityNodeInfo titleNode = node(LINE, title, 150, 70, 700, 150);
+        // 説明文の方が長いトーク名ノードでも getText() をトーク名に使う
+        titleNode.desc = title + " プロフィールを表示";
+        root.children.add(titleNode);
+        root.children.add(node(LINE, "12", 720, 70, 780, 150));
+        root.children.add(descNode(LINE, "検索", 850, 60, 950, 160));
+        root.children.add(descNode(LINE, "その他", 960, 60, 1060, 160));
         int top = Math.max(320, 2100 - msgs.length * 170);
         for (String[] m : msgs) {
             boolean own = "1".equals(m[1]);
@@ -537,6 +589,128 @@ public class ServiceTest {
                 "list-return-new only new read");
     }
 
+    // 「戻る」ボタンをトーク名と取り違えない: 一覧→1つ目→一覧→2つ目で
+    // 過去分を読まず、その後の新着は読む
+    static void backButtonTitleSwitch() throws Exception {
+        freshService();
+        lineListScreen();
+        settle(2000);
+        check(spoken().isEmpty(), "back-button list preview not read");
+        lineScreenWithBack("山田さん", new String[][]{
+                {"山田さんの過去の発言その一です", "0"},
+                {"山田さんの過去の発言その二です", "0"},
+                {"山田さんの過去の発言その三です", "0"}});
+        settle(3000);
+        check(spoken().isEmpty(), "back-button first talk past not read");
+        lineListScreen();
+        settle(2000);
+        check(spoken().isEmpty(), "back-button back to list not read");
+        lineScreenWithBack("佐藤さん", new String[][]{
+                {"佐藤さんの過去の発言その一です", "0"},
+                {"佐藤さんの過去の発言その二です", "0"},
+                {"佐藤さんの過去の発言その三です", "0"}});
+        settle(3000);
+        check(spoken().isEmpty(),
+                "back-button second talk past not read (title not 戻る)");
+        String diag = diagLog();
+        check(diag.contains("トーク名判定変化")
+                        && diag.contains("取れた=あり")
+                        && diag.contains("文字数=4")
+                        && diag.contains("位置Y=70")
+                        && diag.contains("前回=別")
+                        && diag.contains("既読登録のみ=3件")
+                        && diag.contains("未読区切り=なし"),
+                "back-button talk title diag line: " + diag);
+        check(!diag.contains("佐藤さん") && !diag.contains("山田さん"),
+                "back-button diag has no talk title itself");
+        lineScreenWithBack("佐藤さん", new String[][]{
+                {"佐藤さんの過去の発言その一です", "0"},
+                {"佐藤さんの過去の発言その二です", "0"},
+                {"佐藤さんの過去の発言その三です", "0"},
+                {"佐藤さんからのその後の新着です", "0"}});
+        settle(3000);
+        check(spoken().equals(Arrays.asList("佐藤さんからのその後の新着です")),
+                "back-button later new message read");
+    }
+
+    // 「LINE本文を診断に残す」オフ時、別アプリ画面でLINE発言を
+    // 再生（音声フォーカス待ち→再生開始）しても本文が診断に残らない
+    static void lineBodyDiagMaskedInOtherApp() throws Exception {
+        freshService();
+        SharedPreferences.get("auto_read").edit()
+                .putBoolean("diag_line_body", false).apply();
+        lineScreen("ぼよーん", new String[][]{
+                {"過去の発言です", "0"}});
+        settle(2000);
+        check(spoken().isEmpty(), "diag-mask baseline");
+        String secret = "秘密の新着メッセージですこれは診断に残ってはいけません";
+        AudioManager.requestResult = AudioManager.AUDIOFOCUS_REQUEST_FAILED;
+        lineScreen("ぼよーん", new String[][]{
+                {"過去の発言です", "0"},
+                {secret, "0"}});
+        settle(3000);
+        check(spoken().isEmpty(), "diag-mask waiting for audio focus");
+        otherApp();
+        settle(6000);
+        check(spoken().isEmpty(), "diag-mask still waiting in other app");
+        AudioManager.requestResult = AudioManager.AUDIOFOCUS_REQUEST_GRANTED;
+        settle(15000);
+        check(countSpoken(secret) == 1, "diag-mask played in other app");
+        String diag = diagLog();
+        check(diag.contains("再生開始")
+                        && diag.contains("音声フォーカス不可"),
+                "diag-mask playback diag lines present: " + diag);
+        check(diag.contains("[" + secret.length() + "字]"),
+                "diag-mask candidate shown as char count only");
+        check(!diag.contains(secret)
+                        && !diag.contains(secret.substring(0, 20)),
+                "diag-mask LINE body not in diag in other app");
+    }
+
+    // 「スキャン実行」「既読のみ」は同内容なら診断に繰り返し残さない
+    static void diagDedupeScanAndSeenOnly() throws Exception {
+        freshService();
+        museScreen("過去の返信なのだ。これは既読登録だけされるはずなのだ。");
+        settle(2000);
+        for (int i = 0; i < 3; i++) {
+            museScreen("過去の返信なのだ。これは既読登録だけされるはずなのだ。");
+            settle(1000);
+        }
+        check(spoken().isEmpty(), "diag-dedupe nothing spoken");
+        String diag = diagLog();
+        check(countOccurrences(diag, " scan スキャン実行") == 1,
+                "diag-dedupe scan-executed once: " + diag);
+        check(countOccurrences(diag, " scan 既読のみ") == 1,
+                "diag-dedupe seen-only once: " + diag);
+    }
+
+    // 未読区切りがヘッダー領域内（画面上部）にあっても、区切り以下は読む
+    static void unreadDividerNearTop() throws Exception {
+        freshService();
+        lineScreenWithBack("山田さん", new String[][]{
+                {"山田さんの過去の発言です", "0"}});
+        settle(2000);
+        check(spoken().isEmpty(), "divider-top first talk baseline");
+        lineListScreen();
+        settle(2000);
+        AccessibilityNodeInfo root = node(LINE, "", 0, 0, 1080, 2400);
+        root.children.add(descNode(LINE, "戻る", 20, 60, 140, 160));
+        root.children.add(node(LINE, "佐藤さん", 150, 70, 700, 150));
+        root.children.add(node(LINE, "ここから未読メッセージ", 300, 190, 800, 250));
+        root.children.add(node(LINE, "未読の発言その一です", 160, 320, 820, 430));
+        root.children.add(node(LINE, "未読の発言その二です", 160, 490, 820, 600));
+        AccessibilityService.root = root;
+        event(LINE);
+        settle(3000);
+        check(spoken().equals(Arrays.asList(
+                        "未読の発言その一です", "未読の発言その二です")),
+                "divider-top unread below divider read");
+        String diag = diagLog();
+        check(diag.contains("トーク名判定変化")
+                        && diag.contains("未読区切り=あり"),
+                "divider-top diag shows divider: " + diag);
+    }
+
     public static void main(String[] args) throws Exception {
         callTest(15000);
         callTest(40000);
@@ -554,6 +728,10 @@ public class ServiceTest {
         listReturnNoNew();
         listReturnOneNew();
         titleAppearsLater();
+        backButtonTitleSwitch();
+        unreadDividerNearTop();
+        lineBodyDiagMaskedInOtherApp();
+        diagDedupeScanAndSeenOnly();
         scanBeforeOnDoneKeepsQueue();
         longGrowing();
         System.out.println("ALL PASS (service)");

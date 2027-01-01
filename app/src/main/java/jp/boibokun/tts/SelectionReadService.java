@@ -464,6 +464,10 @@ public class SelectionReadService extends AccessibilityService {
         boolean quotePreview;    // 構造判定で引用プレビューとみなした
         boolean combinedParent;  // 子ブロック複数を含む結合ブロック
         String quoteStrippedFrom; // 構造判定で剥がした引用文（診断用）
+        // text が getText() でなく contentDescription 由来か。
+        // 「戻る」ボタン等の説明文だけのノードをトーク名と取り違えないため。
+        boolean fromContentDescription;
+        String plainText = ""; // getText() の文字列（トーク名判定用）
     }
 
     private static String hashTextOf(BlockInfo info) {
@@ -501,6 +505,17 @@ public class SelectionReadService extends AccessibilityService {
     private long lastLineScanAtMs = 0; // 前回のLINEスキャン時刻（連続性判定用）
     private String currentLineTalkTitle;
     private boolean lineTalkBaselinePending = false;
+    // トーク名判定の診断用。前回スキャンで判定したトーク名（null=取れず／
+    // 一覧画面）と、判定が変わったときに1行だけ残すための保留情報。
+    // トーク名自体は診断に残さない（文字数・位置・前回との関係だけ）。
+    private String lastDetectedLineTalkTitle;
+    private boolean lineTalkTitleDetectionSeen = false;
+    private boolean pendingTalkTitleDiag = false;
+    private boolean pendingTalkTitleFound = false;
+    private int pendingTalkTitleChars = 0;
+    private int pendingTalkTitleTop = -1;
+    private float pendingTalkTitleTopRatio = -1f;
+    private String pendingTalkTitleRelation = ""; // 初回／同じ／別
     // 音声フォーカス失敗時の再試行（項目を消さずに待つ）
     private QueuedBlock currentAutoBlock;
     private long focusRetryUntilMs = 0;
@@ -517,6 +532,11 @@ public class SelectionReadService extends AccessibilityService {
     private int periodicSkipCounter = 0;
     private String lastPeriodicDiagKey;
     private long lastPeriodicDiagAtMs = 0;
+    // 「スキャン実行」「既読のみ」の診断間引き用（カテゴリ→直前の内容キー）。
+    // イベントスキャンごとにこの2行が対で増え、診断12行枠を埋めるため、
+    // 同内容は内容が変わるまで繰り返し残さない。
+    private final LinkedHashMap<String, String> lastDedupedDiagKey =
+            new LinkedHashMap<>();
     // 次回スキャンは既読登録のみ。立つのはスイッチをオンにした／対象
     // パッケージ設定を変更した瞬間と、既読履歴が空のまま初回読み込み
     // したとき（loadSeenIfNeeded）だけ。サービス再起動直後に無条件で
@@ -617,16 +637,19 @@ public class SelectionReadService extends AccessibilityService {
                     && isAutoEnabled()) {
                 // 通話中等でフォーカスを取れなかった／着信で止まった項目は
                 // 消さずにキュー先頭へ戻し、時間を空けて再試行する。
-                pendingAutoQueue.add(0, currentAutoBlock);
+                QueuedBlock focusWaiting = currentAutoBlock;
+                pendingAutoQueue.add(0, focusWaiting);
                 currentAutoBlock = null;
                 focusRetryCount++;
                 long delay = focusRetryDelayMs(focusRetryCount);
                 focusRetryUntilMs = nowMs() + delay;
-                diag(lastWindowPackage, "scan",
+                // 本文の伏せ判定は表示中アプリでなく項目のkindで決める
+                // （別アプリ画面でLINE発言を再生待ちしても本文を残さない）。
+                diagForKind(focusWaiting.kind, lastWindowPackage, "scan",
                         "音声フォーカス不可のため待機(再試行" + focusRetryCount
                                 + "回目 " + (delay / 1000) + "秒後 残キュー"
                                 + pendingAutoQueue.size() + "件)",
-                        pendingAutoQueue.get(0).text);
+                        focusWaiting.text);
                 handler.postDelayed(this::tryStartQueuedAutoRead, delay);
                 updateIndicator();
                 return;
@@ -844,11 +867,39 @@ public class SelectionReadService extends AccessibilityService {
      * 文字数だけ、判定結果に埋め込まれた引用・本文・説明文の先頭も伏せる）。
      */
     private void diag(String pkg, String eventKind, String result, String candidate) {
+        diag(pkg, eventKind, result, candidate, LINE_PACKAGE.equals(pkg));
+    }
+
+    /**
+     * 項目のkindで本文の伏せ判定をする診断。再生開始・順序待ち・
+     * 音声フォーカス待ち・ウォッチドッグ強制確定／強制開始など、
+     * 表示中アプリ（pkg）が項目の出所と違う場面で使う。別アプリ画面で
+     * LINE発言を再生しても、設定オフなら本文を診断に残さない。
+     */
+    private void diagForKind(String kind, String pkg, String eventKind,
+                             String result, String candidate) {
+        diag(pkg, eventKind, result, candidate, KIND_LINE.equals(kind));
+    }
+
+    private void diag(String pkg, String eventKind, String result,
+                      String candidate, boolean candidateIsLine) {
+        // 「スキャン実行」「既読のみ」は同内容なら間引く（定期スキャンは
+        // diagPeriodic 側で30秒間引き済みなので対象外）。
+        if ("scan".equals(eventKind) && result != null) {
+            String category = result.startsWith("スキャン実行") ? "scanExec"
+                    : result.startsWith("既読のみ") ? "seenOnly" : null;
+            if (category != null) {
+                String key = pkg + "|" + result + "|"
+                        + (candidate == null ? "" : hashOf(candidate));
+                if (key.equals(lastDedupedDiagKey.get(category))) return;
+                lastDedupedDiagKey.put(category, key);
+            }
+        }
         String time = new java.text.SimpleDateFormat("HH:mm:ss", Locale.US)
                 .format(new java.util.Date());
         // LINE本文は既定で診断に残さない（文字数と判定理由だけ）。
         // 引用診断の引用・本文の先頭も同じく伏せる。設定で残すこともできる。
-        boolean hideLineBody = LINE_PACKAGE.equals(pkg)
+        boolean hideLineBody = candidateIsLine
                 && !getSharedPreferences(AUTO_PREFS, MODE_PRIVATE)
                         .getBoolean(DIAG_LINE_BODY_KEY, false);
         String shownResult = hideLineBody && result != null
@@ -1005,8 +1056,8 @@ public class SelectionReadService extends AccessibilityService {
                 it.remove();
                 if (seenHashes.contains(e.getKey())
                         || (!pb.media && isCoveredByRecentRead(pb.text))) {
-                    diag(lastWindowPackage, "watchdog",
-                            "安定確認待ちを破棄(既読/包含 " 
+                    diagForKind(pb.kind, lastWindowPackage, "watchdog",
+                            "安定確認待ちを破棄(既読/包含 "
                                     + ((now - pb.firstSeenMs) / 1000) + "秒)", pb.text);
                     continue;
                 }
@@ -1032,8 +1083,8 @@ public class SelectionReadService extends AccessibilityService {
                     rememberReadText(pb.text, chain);
                 }
                 enqueued = true;
-                diag(lastWindowPackage, "watchdog",
-                        "安定確認待ちを強制確定(" 
+                diagForKind(pb.kind, lastWindowPackage, "watchdog",
+                        "安定確認待ちを強制確定("
                                 + ((now - pb.firstSeenMs) / 1000) + "秒 直近スキャン "
                                 + timeLabel(lastScanAtMs) + ")", pb.text);
             }
@@ -1056,7 +1107,7 @@ public class SelectionReadService extends AccessibilityService {
                 && now >= focusRetryUntilMs) {
             QueuedBlock head = pendingAutoQueue.get(0);
             if (now - head.enqueuedMs > AUTO_STALL_MS) {
-                diag(lastWindowPackage, "watchdog",
+                diagForKind(head.kind, lastWindowPackage, "watchdog",
                         "再生キュー詰まりを強制開始(待ち"
                                 + ((now - head.enqueuedMs) / 1000) + "秒 直近スキャン "
                                 + timeLabel(lastScanAtMs) + ")", head.text);
@@ -1223,6 +1274,12 @@ public class SelectionReadService extends AccessibilityService {
             if (!periodic) {
                 diag(pkg, "scan", baselineOnly ? "スキャン実行(既読登録)" : "スキャン実行", null);
             }
+            Rect rootBounds = new Rect();
+            root.getBoundsInScreen(rootBounds);
+            int screenWidth = rootBounds.width() > 0 ? rootBounds.width()
+                    : getResources().getDisplayMetrics().widthPixels;
+            int screenHeight = rootBounds.height() > 0 ? rootBounds.height()
+                    : getResources().getDisplayMetrics().heightPixels;
             LinkedHashMap<String, BlockInfo> blocks = new LinkedHashMap<>();
             collectBlocks(root, 0, blocks, new int[]{0}, "", isLine ? 2 : AUTO_MIN_CHARS, isLine);
             if (isLine) {
@@ -1235,7 +1292,8 @@ public class SelectionReadService extends AccessibilityService {
                 long recordNow = nowMs();
                 for (BlockInfo b : blocks.values()) {
                     if (b.mediaLabel != null || b.quotePreview
-                            || b.combinedParent) continue;
+                            || b.combinedParent
+                            || isLineHeaderBlock(b, screenHeight)) continue;
                     String clean = cleanLineForReading(b.text);
                     if (clean.length() >= 2 && lineUiReason(clean) == null) {
                         recordLineText(clean, recordNow,
@@ -1259,12 +1317,6 @@ public class SelectionReadService extends AccessibilityService {
                     unchangedPeriodicCount = 0;
                 }
             }
-            Rect rootBounds = new Rect();
-            root.getBoundsInScreen(rootBounds);
-            int screenWidth = rootBounds.width() > 0 ? rootBounds.width()
-                    : getResources().getDisplayMetrics().widthPixels;
-            int screenHeight = rootBounds.height() > 0 ? rootBounds.height()
-                    : getResources().getDisplayMetrics().heightPixels;
             long now = nowMs();
 
             // LINEスキャンの連続性（前回から3秒以内か）。別アプリへ
@@ -1283,6 +1335,10 @@ public class SelectionReadService extends AccessibilityService {
                     // 切らないと、同じトークへ戻ったとき既読の短文が
                     // 再送扱いで読み直される。
                     lastLineScanAtMs = 0;
+                    // 一覧ではトーク名判定は「なし」。同じトークへ戻った
+                    // ときに判定変化として診断へ1行残せるよう記録だけ更新する。
+                    lastDetectedLineTalkTitle = null;
+                    lineTalkTitleDetectionSeen = true;
                     if (periodic) {
                         diagPeriodic(pkg, "LINE一覧画面のため読まない", null);
                     } else {
@@ -1290,6 +1346,28 @@ public class SelectionReadService extends AccessibilityService {
                     }
                     return;
                 }
+            }
+
+            // LINEトーク名判定とヘッダー除外。ヘッダー領域（トーク名判定に
+            // 使う範囲）のブロックは発言として読まない（「戻る」ボタンや
+            // トーク名自体、未読数バッジ等）。文脈・既読登録の対象からも外す。
+            String talkTitle = null;
+            int lineDividerBottom = -1;
+            if (isLine) {
+                BlockInfo titleBlock = detectLineTalkTitleBlock(kept, screenHeight);
+                talkTitle = titleBlock != null
+                        ? titleBlock.plainText.trim() : null;
+                noteLineTalkTitleDetection(talkTitle, titleBlock, screenHeight);
+                // 未読区切りはヘッダー領域内（画面上部）にあることもある。
+                // ヘッダー除外で消える前に位置を控え、既読登録判定で使う。
+                for (BlockInfo b : kept) {
+                    if (b.bounds != null
+                            && b.text.contains("ここから未読メッセージ")) {
+                        lineDividerBottom = Math.max(lineDividerBottom,
+                                b.bounds.bottom);
+                    }
+                }
+                kept.removeIf(b -> isLineHeaderBlock(b, screenHeight));
             }
 
             // LINE短文の文脈（直上の発言・送信者ヒント）。同じ短文でも
@@ -1336,7 +1414,6 @@ public class SelectionReadService extends AccessibilityService {
                 // トーク名が取れない場合は、初回・スイッチオン直後の
                 // 既読登録だけ行い、切替判定はしない（既読ハッシュで
                 // 過去分の再読を防ぐ。INSTALL_FOR_MUSE.md に明記）。
-                String talkTitle = detectLineTalkTitle(kept, screenHeight);
                 boolean hasMessages = hasLineMessages(kept, screenHeight);
                 if (talkTitle != null) {
                     if (currentLineTalkTitle == null) {
@@ -1368,6 +1445,11 @@ public class SelectionReadService extends AccessibilityService {
                     baselinePendingKinds.add(KIND_LINE);
                     lineFirstScanPending = false;
                     lineTalkBaselinePending = false;
+                } else {
+                    // 既読登録が走らない判定変化（同じトークへ戻った等）も
+                    // 1行だけ残す。既読登録が走る場合は件数が確定する
+                    // 下の既読登録処理で残す。
+                    emitPendingTalkTitleDiag(pkg, 0, lineDividerBottom >= 0);
                 }
             }
 
@@ -1376,22 +1458,17 @@ public class SelectionReadService extends AccessibilityService {
                 // LINE表示開始・トーク切替直後）: その時点の表示を
                 // 既読登録のみ。ただしLINEの「ここから未読メッセージ」
                 // 区切りより下は未読として通常どおり読む。
-                int dividerBottom = -1;
-                if (isLine) {
-                    for (BlockInfo block : kept) {
-                        if (block.bounds != null
-                                && block.text.contains("ここから未読メッセージ")) {
-                            dividerBottom = Math.max(dividerBottom,
-                                    block.bounds.bottom);
-                        }
-                    }
-                }
+                int dividerBottom = isLine ? lineDividerBottom : -1;
                 List<BlockInfo> belowDivider = new ArrayList<>();
+                int baselineOnlyCount = 0;
                 for (BlockInfo block : kept) {
                     if (dividerBottom >= 0 && block.bounds != null
                             && block.bounds.top > dividerBottom) {
                         belowDivider.add(block);
                         continue;
+                    }
+                    if (!block.text.contains("ここから未読メッセージ")) {
+                        baselineOnlyCount++;
                     }
                     String h = hashFor(kind, hashTextOf(block));
                     markSeen(h);
@@ -1411,6 +1488,10 @@ public class SelectionReadService extends AccessibilityService {
                 trimSeen();
                 baselinePendingKinds.remove(kind);
                 baselineRetries = 0;
+                if (isLine) {
+                    emitPendingTalkTitleDiag(pkg, baselineOnlyCount,
+                            dividerBottom >= 0);
+                }
                 if (!belowDivider.isEmpty()) {
                     diag(pkg, "scan", "既読登録(初回)＋未読区切り以下"
                             + belowDivider.size() + "件を読む", null);
@@ -2391,7 +2472,7 @@ public class SelectionReadService extends AccessibilityService {
             if (pendingAutoQueue.size() > AUTO_QUEUE_MAX) {
                 // 連結先が無い場合は上限を超えても破棄しない。既読登録
                 // 済みのブロックを捨てると二度と読まれないため。
-                diag(pkg, diagKind,
+                diagForKind(item.kind, pkg, diagKind,
                         "キュー上限超過だが破棄せず保持("
                                 + pendingAutoQueue.size() + "件)",
                         item.text);
@@ -2439,7 +2520,7 @@ public class SelectionReadService extends AccessibilityService {
                     && now - head.enqueuedMs < AUTO_ORDER_HOLD_MAX_MS) {
                 if (now - lastOrderHoldDiagAtMs >= 2000) {
                     lastOrderHoldDiagAtMs = now;
-                    diag(lastWindowPackage, "scan",
+                    diagForKind(head.kind, lastWindowPackage, "scan",
                             "順序待ち(上のブロック安定確認中)", head.text);
                 }
                 scheduleAutoScan(AUTO_CONFIRM_MS);
@@ -2449,7 +2530,8 @@ public class SelectionReadService extends AccessibilityService {
         pendingAutoQueue.remove(0);
         currentAutoBlock = head;
         long elapsed = now - head.firstSeenMs;
-        diag(lastWindowPackage, "scan", "再生開始 初出から" + elapsed + "ms "
+        diagForKind(head.kind, lastWindowPackage, "scan",
+                "再生開始 初出から" + elapsed + "ms "
                 + head.boundsLabel + " top=" + head.top
                 + " 残キュー " + queueOrderLabel(), head.text);
         startAutoRead(head.text);
@@ -2529,6 +2611,8 @@ public class SelectionReadService extends AccessibilityService {
                 info.ancestorBounds = new ArrayList<>(ancestorBounds);
                 info.hint = ancestorHint;
                 info.hashText = mediaSignature(media[0], desc, node, nodeBounds);
+                info.fromContentDescription = text.isEmpty();
+                info.plainText = text;
                 BlockInfo prev = out.get(info.hashText);
                 if (prev == null || leftOf(info) < leftOf(prev)) {
                     out.put(info.hashText, info);
@@ -2536,6 +2620,12 @@ public class SelectionReadService extends AccessibilityService {
             } else if (best.length() >= minChars && hasEnoughLetters(best, minChars)) {
                 BlockInfo info = new BlockInfo();
                 info.text = best;
+                // getText() に文字が無く説明文だけのノード（「戻る」ボタン等）は
+                // 由来を記録する。getText() があるノードは、説明文の方が長くて
+                // text にそちらを採用していてもトーク名候補になり得る
+                // （その場合は plainText をトーク名として使う）。
+                info.fromContentDescription = text.isEmpty();
+                info.plainText = text;
                 info.bounds = nodeBounds.width() > 0 ? nodeBounds : null;
                 info.ancestorBounds = new ArrayList<>(ancestorBounds);
                 info.hint = ancestorHint;
@@ -3131,6 +3221,8 @@ public class SelectionReadService extends AccessibilityService {
                         && b.text.contains(pair.lower.text)) {
                     b.text = pair.lower.text;
                     b.bounds = pair.lower.bounds;
+                    b.fromContentDescription = pair.lower.fromContentDescription;
+                    b.plainText = pair.lower.plainText;
                     b.quoteStrippedFrom = pair.upper.text;
                 }
             }
@@ -3295,21 +3387,87 @@ public class SelectionReadService extends AccessibilityService {
         return headerTalk;
     }
 
+    /** LINEヘッダー領域（トーク名判定に使う範囲）のブロックか。 */
+    private boolean isLineHeaderBlock(BlockInfo b, int screenHeight) {
+        return b != null && b.bounds != null && screenHeight > 0
+                && b.bounds.top <= screenHeight * 0.09f
+                && b.bounds.bottom <= screenHeight * 0.14f;
+    }
+
+    /**
+     * トーク名判定の変化を記録する。判定が変わったときだけ診断用の
+     * 保留情報を作り、既読登録件数が確定した時点で1行残す
+     * （emitPendingTalkTitleDiag）。トーク名自体は残さない。
+     */
+    private void noteLineTalkTitleDetection(String talkTitle,
+                                            BlockInfo titleBlock,
+                                            int screenHeight) {
+        boolean changed = !lineTalkTitleDetectionSeen
+                || (talkTitle == null
+                        ? lastDetectedLineTalkTitle != null
+                        : !talkTitle.equals(lastDetectedLineTalkTitle));
+        if (changed) {
+            pendingTalkTitleDiag = true;
+            pendingTalkTitleFound = talkTitle != null;
+            pendingTalkTitleChars = talkTitle != null ? talkTitle.length() : 0;
+            pendingTalkTitleTop = titleBlock != null && titleBlock.bounds != null
+                    ? titleBlock.bounds.top : -1;
+            pendingTalkTitleTopRatio = pendingTalkTitleTop >= 0 && screenHeight > 0
+                    ? (float) pendingTalkTitleTop / screenHeight : -1f;
+            pendingTalkTitleRelation = currentLineTalkTitle == null ? "初回"
+                    : talkTitle != null
+                            && talkTitle.equals(currentLineTalkTitle) ? "同じ"
+                    : "別";
+        }
+        lastDetectedLineTalkTitle = talkTitle;
+        lineTalkTitleDetectionSeen = true;
+    }
+
+    /** 保留中のトーク名判定変化を診断に1行残す（無ければ何もしない）。 */
+    private void emitPendingTalkTitleDiag(String pkg, int baselineOnlyCount,
+                                          boolean hasDivider) {
+        if (!pendingTalkTitleDiag) return;
+        pendingTalkTitleDiag = false;
+        String y = pendingTalkTitleTop >= 0
+                ? pendingTalkTitleTop + String.format(Locale.US, "(%.2f)",
+                        pendingTalkTitleTopRatio)
+                : "なし";
+        diag(pkg, "scan", "トーク名判定変化 取れた="
+                + (pendingTalkTitleFound ? "あり" : "なし")
+                + " 文字数=" + pendingTalkTitleChars
+                + " 位置Y=" + y
+                + " 前回=" + pendingTalkTitleRelation
+                + " 既読登録のみ=" + baselineOnlyCount + "件"
+                + " 未読区切り=" + (hasDivider ? "あり" : "なし"), null);
+    }
+
     /**
      * LINEのトーク名（画面上部ヘッダー）を推定する。取れなければ null。
      * ヘッダー領域（画面高の上9%以内）にある短いテキストのうち、
      * UI定型文言でない最も上のものをトーク名とみなす。発言バブルは
      * ヘッダーより下に表示される前提。
+     * contentDescription 由来のブロック（「戻る」ボタン等、getText() に
+     * 文字が無いもの）は候補にしない。実機では一番上のブロックが
+     * 「戻る」[2字]で、どのトークでも同じ名前と判定されてトーク切替の
+     * 既読登録が走らず、過去分がまとめて読まれていた。
+     * 「戻る」「前に戻る」「検索」「メニュー」「その他」と数字だけの
+     * 文字（未読数バッジ等）も候補から除く。
      */
-    private String detectLineTalkTitle(List<BlockInfo> kept, int screenHeight) {
+    private BlockInfo detectLineTalkTitleBlock(List<BlockInfo> kept,
+                                               int screenHeight) {
         if (screenHeight <= 0) return null;
         BlockInfo best = null;
         for (BlockInfo b : kept) {
             if (b.mediaLabel != null || b.bounds == null) continue;
-            if (b.bounds.top > screenHeight * 0.09f
-                    || b.bounds.bottom > screenHeight * 0.14f) continue;
-            String t = b.text.trim();
+            if (b.fromContentDescription) continue;
+            if (!isLineHeaderBlock(b, screenHeight)) continue;
+            // トーク名は getText() の文字だけを使う（説明文だけの
+            // 「戻る」ボタン等は plainText が空なので候補にならない）。
+            String t = b.plainText != null ? b.plainText.trim() : "";
             if (t.isEmpty() || t.length() > 40) continue;
+            if (t.equals("戻る") || t.equals("前に戻る") || t.equals("検索")
+                    || t.equals("メニュー") || t.equals("その他")) continue;
+            if (t.matches("[0-9０-９]+")) continue;
             if (lineUiReason(t) != null) continue;
             if (t.contains("ここから未読メッセージ")) continue;
             if (best == null || b.bounds.top < best.bounds.top
@@ -3318,7 +3476,7 @@ public class SelectionReadService extends AccessibilityService {
                 best = b;
             }
         }
-        return best != null ? best.text.trim() : null;
+        return best;
     }
 
     /** LINE画面に発言らしいブロック（ヘッダーより下）が1件以上あるか。 */
