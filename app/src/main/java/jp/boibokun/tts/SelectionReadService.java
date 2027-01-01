@@ -50,6 +50,8 @@ import java.util.Map;
  * 新着として読む。方向不明時は画面下部寄りなら新着、上部寄りなら
  * 過去ログと位置で判定する（v0.4.8では方向を問わず過去ログ扱いして
  * 新着返信を読み漏らした）。
+ * 複数ブロックは画面上のY座標（上→下）の順に読む。安定確認の確定
+ * タイミングがずれても、再生待ち行列全体を表示順に並べ替える。
  * 画面内容そのものは保存しない・送信しない（保存するのは既読判定の
  * ハッシュだけ）。
  */
@@ -130,9 +132,22 @@ public class SelectionReadService extends AccessibilityService {
     // 過去ログとして既読登録したブロック（ハッシュ→登録時刻）。
     // 誤判定救済用に直近分だけ保持する。
     private final LinkedHashMap<String, Long> pastExcludedAtMs = new LinkedHashMap<>();
-    // 再生中に来た次の候補（最大5件。従来は1件上書きで、出力が続くと
-    // 先にキューした分が既読のまま消えていた）
-    private final ArrayDeque<String> pendingAutoQueue = new ArrayDeque<>();
+    // 再生待ち行列（最大5件）。ブロック単位で持ち、初出時刻と画面上の
+    // Y位置で表示順（上→下）に並べ替える。安定確認の確定タイミングが
+    // ずれても、上のブロックが下のブロックより先に読まれるようにする。
+    private static final class QueuedBlock {
+        String text;
+        int top;          // 画面上の上端Y（不明なら Integer.MAX_VALUE）
+        long firstSeenMs; // 成長チェーンの初出
+        long enqueuedMs;  // キュー投入時刻（順序待ちの上限判定用）
+        long seq;         // 同条件時の安定順序
+    }
+    private final ArrayList<QueuedBlock> pendingAutoQueue = new ArrayList<>();
+    private long autoQueueSeq = 0;
+    private long lastOrderHoldDiagAtMs = 0;
+    // 上のブロックが安定確認待ちの間、下のブロックの再生開始を待つ上限。
+    // これを超えたら順序より読み漏らし回避を優先して再生する。
+    private static final long AUTO_ORDER_HOLD_MAX_MS = 2500;
     // 安定確認待ちの新規候補（キー=ハッシュ）。同一内容を2回確認するまで
     // 読み上げ・既読登録しない。接頭辞関係の成長は同一候補として引き継ぐ。
     private static final class PendingBlock {
@@ -141,6 +156,13 @@ public class SelectionReadService extends AccessibilityService {
         long detectedMs;   // この形を最初に検出した時刻（所要時間診断用）
         long lastSeenMs;
         int sightings;
+        int top = Integer.MAX_VALUE; // 画面上の上端Y（順序判定用）
+    }
+    // 安定確認を通過したブロック（表示順ソート用の位置・初出付き）
+    private static final class ReadyBlock {
+        String text;
+        int top = Integer.MAX_VALUE;
+        long firstSeenMs;
     }
     private final LinkedHashMap<String, PendingBlock> pendingBlocks = new LinkedHashMap<>();
     // 候補ブロックとその画面上の位置・送信者ヒント（自分の発言の除外判定用）
@@ -198,9 +220,9 @@ public class SelectionReadService extends AccessibilityService {
         player = new TextPlayer(this, error -> handler.post(() -> {
             if (error != null) Log.e(TAG, "read failed", error);
             hideButton();
-            // 自動読み上げのキューがあれば続けて読む。割り込みはしない。
-            if (!pendingAutoQueue.isEmpty() && isAutoEnabled()) {
-                startAutoRead(pendingAutoQueue.pollFirst());
+            // 自動読み上げのキューがあれば表示順で続けて読む。割り込みはしない。
+            if (isAutoEnabled()) {
+                tryStartQueuedAutoRead();
             } else {
                 pendingAutoQueue.clear();
             }
@@ -578,8 +600,7 @@ public class SelectionReadService extends AccessibilityService {
             }
 
             // 新規候補を安定確認待ちに入れ、安定したものだけ確定する
-            List<String> ready = new ArrayList<>();
-            long readyFirstSeenMs = Long.MAX_VALUE; // 所要時間診断用
+            List<ReadyBlock> ready = new ArrayList<>();
             int unstable = 0;
             int ownExcluded = 0;
             int pastExcluded = 0;
@@ -668,6 +689,7 @@ public class SelectionReadService extends AccessibilityService {
                 if (pb.sightings == 0) pb.detectedMs = now;
                 pb.lastSeenMs = now;
                 pb.sightings++;
+                if (info.bounds != null) pb.top = info.bounds.top;
                 boolean stable = pb.sightings >= 2
                         && now - pb.firstSeenMs >= AUTO_STABLE_MIN_MS;
                 // 文末記号で終わる完成形らしいブロックは、初出から
@@ -679,8 +701,11 @@ public class SelectionReadService extends AccessibilityService {
                 }
                 boolean capped = now - pb.firstSeenMs >= AUTO_STABLE_CAP_MS;
                 if (stable || capped) {
-                    ready.add(block);
-                    readyFirstSeenMs = Math.min(readyFirstSeenMs, pb.firstSeenMs);
+                    ReadyBlock rb = new ReadyBlock();
+                    rb.text = block;
+                    rb.top = pb.top;
+                    rb.firstSeenMs = pb.firstSeenMs;
+                    ready.add(rb);
                     markSeen(hash);
                     pendingBlocks.remove(hash);
                     if (capped && !stable) {
@@ -709,37 +734,63 @@ public class SelectionReadService extends AccessibilityService {
                 // 安定確認待ちがあれば確認スキャンを予約する。
                 // 候補なし／既読のみでも定期再スキャンが後から拾う。
                 if (unstable > 0) scheduleAutoScan(AUTO_CONFIRM_MS);
+                // 順序待ちで止まっていたキューがあれば開始を試みる
+                // （上のブロックが消えた／待ち上限を超えた場合の救済）。
+                if (player == null || !player.isPlaying()) {
+                    tryStartQueuedAutoRead();
+                }
                 return;
             }
 
+            // 表示順（上→下）に並べ替える。添付カードを挟んで前後に
+            // テキストがある場合も、Y座標順なら自然に上から読める。
+            ready.sort(Comparator
+                    .comparingLong((ReadyBlock r) -> r.firstSeenMs)
+                    .thenComparingInt(r -> r.top));
             // 上限打ち切りで部分を読んだ後の完成形は差分だけ読む
-            List<String> toRead = new ArrayList<>();
-            for (String block : ready) {
-                String diff = diffFromRecentRead(block);
-                if (!diff.trim().isEmpty()) toRead.add(diff);
-                rememberReadText(block);
+            List<ReadyBlock> toRead = new ArrayList<>();
+            for (ReadyBlock rb : ready) {
+                String diff = diffFromRecentRead(rb.text);
+                if (!diff.trim().isEmpty()) {
+                    ReadyBlock d = new ReadyBlock();
+                    d.text = diff.length() > AUTO_MAX_CHARS
+                            ? diff.substring(0, AUTO_MAX_CHARS) : diff;
+                    d.top = rb.top;
+                    d.firstSeenMs = rb.firstSeenMs;
+                    toRead.add(d);
+                }
+                rememberReadText(rb.text);
             }
+            String kind = periodic ? "periodic" : "scan";
             if (toRead.isEmpty()) {
-                diag(pkg, periodic ? "periodic" : "scan", "既読部分のみで省略", ready.get(0));
+                diag(pkg, kind, "既読部分のみで省略", ready.get(0).text);
                 if (unstable > 0) scheduleAutoScan(AUTO_CONFIRM_MS);
                 return;
             }
-            String text = String.join("\n", toRead);
-            if (text.length() > AUTO_MAX_CHARS) {
-                text = text.substring(0, AUTO_MAX_CHARS);
+            // ブロック単位で待ち行列へ表示順に挿入する。再生中のものは
+            // 止めない。上のブロックが安定確認待ちなら、下のブロックの
+            // 再生開始は tryStartQueuedAutoRead 側で少し待つ。
+            for (ReadyBlock rb : toRead) {
+                QueuedBlock qb = new QueuedBlock();
+                qb.text = rb.text;
+                qb.top = rb.top;
+                qb.firstSeenMs = rb.firstSeenMs;
+                qb.enqueuedMs = now;
+                qb.seq = autoQueueSeq++;
+                pendingAutoQueue.add(qb);
             }
-            String kind = periodic ? "periodic" : "scan";
+            pendingAutoQueue.sort(Comparator
+                    .comparingLong((QueuedBlock q) -> q.firstSeenMs)
+                    .thenComparingInt(q -> q.top)
+                    .thenComparingLong(q -> q.seq));
+            while (pendingAutoQueue.size() > AUTO_QUEUE_MAX) {
+                pendingAutoQueue.remove(0); // 上限超過は古い方を落とす
+            }
             if (player != null && player.isPlaying()) {
-                if (pendingAutoQueue.size() >= AUTO_QUEUE_MAX) {
-                    pendingAutoQueue.pollFirst(); // 上限超過は古い方を落とす
-                }
-                pendingAutoQueue.addLast(text);
-                diag(pkg, kind, "キュー(" + pendingAutoQueue.size() + "件)", text);
+                diag(pkg, kind, "キュー(" + pendingAutoQueue.size() + "件)",
+                        toRead.get(0).text);
             } else {
-                long elapsed = readyFirstSeenMs == Long.MAX_VALUE ? -1
-                        : System.currentTimeMillis() - readyFirstSeenMs;
-                diag(pkg, kind, "再生開始 初出から" + elapsed + "ms", text);
-                startAutoRead(text);
+                tryStartQueuedAutoRead();
             }
             if (unstable > 0) scheduleAutoScan(AUTO_CONFIRM_MS);
         } finally {
@@ -934,6 +985,38 @@ public class SelectionReadService extends AccessibilityService {
         }, "boibokun-warmup").start();
     }
 
+    /**
+     * 待ち行列の先頭（表示順で最上位）を再生開始する。
+     * 先頭より上（小さいY）に安定確認待ちブロックがあり、その初出が
+     * 先頭と同時期なら、上のブロックの確定を少し待って順序を守る。
+     * 待ち上限（2.5秒）を超えたら読み漏らし回避を優先して開始する。
+     * 再生中のものは止めない（終了時のコールバックで次が始まる）。
+     */
+    private void tryStartQueuedAutoRead() {
+        if (pendingAutoQueue.isEmpty() || !isAutoEnabled()) return;
+        if (player != null && player.isPlaying()) return;
+        QueuedBlock head = pendingAutoQueue.get(0);
+        long now = System.currentTimeMillis();
+        for (PendingBlock pb : pendingBlocks.values()) {
+            if (pb.top < head.top
+                    && pb.firstSeenMs <= head.firstSeenMs + 1000
+                    && now - head.enqueuedMs < AUTO_ORDER_HOLD_MAX_MS) {
+                if (now - lastOrderHoldDiagAtMs >= 2000) {
+                    lastOrderHoldDiagAtMs = now;
+                    diag(lastWindowPackage, "scan",
+                            "順序待ち(上のブロック安定確認中)", head.text);
+                }
+                scheduleAutoScan(AUTO_CONFIRM_MS);
+                return;
+            }
+        }
+        pendingAutoQueue.remove(0);
+        long elapsed = now - head.firstSeenMs;
+        diag(lastWindowPackage, "scan", "再生開始 初出から" + elapsed + "ms",
+                head.text);
+        startAutoRead(head.text);
+    }
+
     private void startAutoRead(String text) {
         selectedText = text;
         showButton();
@@ -1087,6 +1170,13 @@ public class SelectionReadService extends AccessibilityService {
             }
             if (!contained) kept.add(block);
         }
+        // 包含除去は長さ順で行うが、返す順序は画面上の表示順（上→下）に
+        // する。長さ順のままだと下の長いブロックから先に読んでしまう。
+        // 位置不明のブロックは末尾（同士は左端順）。
+        kept.sort(Comparator
+                .comparingInt((BlockInfo b) -> b.bounds != null
+                        ? b.bounds.top : Integer.MAX_VALUE)
+                .thenComparingInt(this::leftOf));
         return kept;
     }
 
