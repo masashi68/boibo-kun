@@ -220,17 +220,25 @@ public class SelectionReadService extends AccessibilityService {
     // 続いたら実質1.5秒間隔に間引いて電池・CPU負荷を抑える
     // （イベントが来たら即座に通常頻度へ戻る）。
     private static final long AUTO_PERIODIC_MS = 250;
-    // 安定確認: 文末記号で終わる完成形らしいブロックは初出で即確定する。
-    // ストリーミング途中で文の切れ目まで読んでも、続きは完成形との
-    // 差分だけをチェーン順に後から読む（diffFromRecentRead 相当の
-    // findReadChain）ため、二重読みにはならない。
-    // 文末記号で終わらないブロックは同一内容を2回（150ms以上あけて、
-    // 確認スキャンは0.15秒後）確認してから読む。
-    // 成長が続いても初出から2秒で打ち切って最新形を読む（遅延の上限。
-    // 続きは差分で読む）。
+    // 安定確認（LINE）: 文末記号で終わる完成形らしいブロックは初出で
+    // 即確定する。文末記号で終わらないブロックは同一内容を2回
+    // （150ms以上あけて、確認スキャンは0.15秒後）確認してから読む。
+    // 成長が続いても初出から2秒で打ち切って最新形を読む。
+    // Museはストリーミングで文の途中で切れないよう、文末
+    // （。！？や改行）までを先に読み、残りは次の文末まで待つ
+    // （museConfirmLength）。0.8秒伸びなければ残りも読み、文末が
+    // 無いまま2秒たったら「、」で切り、それも無ければ伸びが
+    // 止まるまで待つ。続きは差分だけをチェーン順に読むため
+    // 二重読みにはならない。
     private static final long AUTO_CONFIRM_MS = 150;
     private static final long AUTO_STABLE_MIN_MS = 150;
     private static final long AUTO_STABLE_CAP_MS = 2000;
+    private static final long AUTO_MUSE_QUIET_MS = 800;
+    private static final long AUTO_MUSE_COMMA_MS = 2000;
+    // LINE復帰直後、本文だけ既読で文脈が未読の短文を保留する時間。
+    // 直前の発言が段階表示でまだ出ていないことがあるため、見始めて
+    // 2秒たってから文脈で判断する。
+    private static final long LINE_SHORT_HOLD_MS = 2000;
     private static final long AUTO_PENDING_KEEP_MS = 10000; // 一時的に消えた候補の保持
     private static final int AUTO_QUEUE_MAX = 5;            // 再生中キューの上限
     private static final int AUTO_READ_TEXTS_MAX = 20;      // 接頭辞判定用の直近読み上げ保持
@@ -330,6 +338,8 @@ public class SelectionReadService extends AccessibilityService {
         long firstSeenMs;  // 成長チェーンの初出（上限判定用）
         long detectedMs;   // この形を最初に検出した時刻（所要時間診断用）
         long lastSeenMs;
+        long lastGrowthMs; // Muse: 最後に本文が伸びた時刻（静止判定用）
+        long remainderSinceMs; // Muse: 未読の残りが出始めた時刻
         int sightings;
         String kind = ""; // 対象種別（Muse / LINE）
         int top = Integer.MAX_VALUE; // 画面上の上端Y（順序判定用）
@@ -473,6 +483,38 @@ public class SelectionReadService extends AccessibilityService {
         return true;
     }
 
+    /**
+     * 復帰直後の短文保留: 本文だけ既読で文脈が未読の短文は、直前の
+     * 発言が段階表示でまだ出ていないことがあるため、見始めて2秒以内は
+     * 既読登録も読み上げもせず保留する。保留中は「最後に見た時刻」を
+     * 更新しない。直前の発言が無い（文脈が空）場合は保留せず、
+     * 今までどおり読まない。
+     */
+    static boolean isLineShortHold(boolean plainSeen, boolean contextSeen,
+                                   boolean hasPrev, long now,
+                                   long continuousSinceMs,
+                                   long prevVisibleAtMs) {
+        return plainSeen && !contextSeen && hasPrev
+                && continuousSinceMs > 0
+                && prevVisibleAtMs < continuousSinceMs
+                && now - continuousSinceMs < 2000;
+    }
+
+    /**
+     * 保留の2秒が過ぎた後の判断: 文脈が未読で直前の発言が見えていれば、
+     * 離れている間に届いた新しい発言として読む。文脈まで既読なら
+     * 読まない（段階表示で直前が出そろった既読短文）。
+     */
+    static boolean isLineShortJudgeRead(boolean plainSeen, boolean contextSeen,
+                                        boolean hasPrev, long now,
+                                        long continuousSinceMs,
+                                        long prevVisibleAtMs) {
+        return plainSeen && !contextSeen && hasPrev
+                && continuousSinceMs > 0
+                && prevVisibleAtMs < continuousSinceMs
+                && now - continuousSinceMs >= 2000;
+    }
+
     private final LinkedHashMap<String, PendingBlock> pendingBlocks = new LinkedHashMap<>();
     // 候補ブロックとその画面上の位置・送信者ヒント（自分の発言の除外判定用）
     private static final class BlockInfo {
@@ -545,6 +587,11 @@ public class SelectionReadService extends AccessibilityService {
     private boolean lineAfterListScreen = false;
     private String currentLineTalkTitle;
     private boolean lineTalkBaselinePending = false;
+    // 説明文だけのボタン（getText() が空でクラス名が Button で終わる）を
+    // 発言対象から外した記録。実機でボタンの形を確かめられるよう、
+    // 同じラベル＋クラスは診断に1回だけ残す。
+    private final LinkedHashSet<String> lineButtonDiagSeen = new LinkedHashSet<>();
+    private final ArrayList<String> lineButtonExcludedThisScan = new ArrayList<>();
     // トーク表示直後の既読登録（表示が落ち着くまで続ける）。
     private boolean lineBaselineSettling = false;
     private long lineBaselineStartedAtMs = 0;
@@ -1130,7 +1177,9 @@ public class SelectionReadService extends AccessibilityService {
             while (it.hasNext()) {
                 Map.Entry<String, PendingBlock> e = it.next();
                 PendingBlock pb = e.getValue();
-                if (now - pb.firstSeenMs <= AUTO_STALL_MS) continue;
+                // 画面に見え続けている候補（長いストリーミングで文末待ち
+                // 等）は強制確定しない。消えたまま進まないものだけ拾う。
+                if (now - pb.lastSeenMs <= AUTO_STALL_MS) continue;
                 it.remove();
                 if (seenHashes.contains(e.getKey())
                         || (!pb.media && isCoveredByRecentRead(pb.text))) {
@@ -1360,7 +1409,14 @@ public class SelectionReadService extends AccessibilityService {
             int screenHeight = rootBounds.height() > 0 ? rootBounds.height()
                     : getResources().getDisplayMetrics().heightPixels;
             LinkedHashMap<String, BlockInfo> blocks = new LinkedHashMap<>();
+            lineButtonExcludedThisScan.clear();
             collectBlocks(root, 0, blocks, new int[]{0}, "", isLine ? 2 : AUTO_MIN_CHARS, isLine);
+            for (String label : lineButtonExcludedThisScan) {
+                if (lineButtonDiagSeen.add(label)) {
+                    diag(pkg, periodic ? "periodic" : "scan",
+                            "ボタン説明文として除外 " + label, null);
+                }
+            }
             if (isLine) {
                 // 包含除去で子ノード（引用プレビュー・返信本文）が結合
                 // ブロックに吸収される前に、構造で引用を特定する。
@@ -1463,6 +1519,8 @@ public class SelectionReadService extends AccessibilityService {
             // 文脈が違えば別発言として既読判定できるようにする。
             java.util.IdentityHashMap<BlockInfo, String> lineContext =
                     new java.util.IdentityHashMap<>();
+            java.util.IdentityHashMap<BlockInfo, Boolean> lineHasPrev =
+                    new java.util.IdentityHashMap<>();
             java.util.HashMap<String, Long> linePrevVisible =
                     new java.util.HashMap<>(linePlainVisibleAtMs);
             if (isLine) {
@@ -1477,13 +1535,34 @@ public class SelectionReadService extends AccessibilityService {
                     }
                     lineContext.put(b, ctx.length() > 60
                             ? ctx.substring(0, 60) : ctx);
+                    lineHasPrev.put(b, !prevText.isEmpty());
                     if (b.mediaLabel == null) {
                         String clean = cleanLineForReading(b.text);
+                        boolean hasPrev = !prevText.isEmpty();
                         if (clean.length() >= 2 && lineUiReason(clean) == null) {
                             prevText = clean;
                         }
-                        linePlainVisibleAtMs.put(
-                                hashFor(kind, hashTextOf(b)), now);
+                        // 保留中の短文は「最後に見た時刻」を更新しない。
+                        // 更新すると、2秒後の判断で復帰前から見ていた
+                        // ことになって新しい発言として読めなくなる。
+                        boolean belowDivider = lineDividerBottom >= 0
+                                && b.bounds != null
+                                && b.bounds.top > lineDividerBottom;
+                        boolean hold = clean.length() <= 30 && !belowDivider
+                                && isLineShortHold(
+                                        seenHashes.contains(
+                                                hashFor(kind, hashTextOf(b))),
+                                        seenHashes.contains(hashFor(kind,
+                                                lineSeenKey(clean,
+                                                        lineContext.get(b)))),
+                                        hasPrev, now, lineContinuousSinceMs,
+                                        linePrevVisible.getOrDefault(
+                                                hashFor(kind, hashTextOf(b)),
+                                                0L));
+                        if (!hold) {
+                            linePlainVisibleAtMs.put(
+                                    hashFor(kind, hashTextOf(b)), now);
+                        }
                     }
                 }
                 while (linePlainVisibleAtMs.size() > 1000) {
@@ -1690,7 +1769,30 @@ public class SelectionReadService extends AccessibilityService {
                     // 同時刻の上スクロールも「見えなくなった原因」とみなす
                     boolean upScrollSinceVisible = prevVis != null
                             && lastUpScrollAtMs >= prevVis;
-                    if (isLineRepeatOccurrence(plainSeen, contextSeen,
+                    boolean hasPrev = Boolean.TRUE.equals(lineHasPrev.get(info));
+                    boolean belowDivider = lineDividerBottom >= 0
+                            && info.bounds != null
+                            && info.bounds.top > lineDividerBottom;
+                    if (!belowDivider && countPlainOccurrences(kept, kind,
+                                    plainHash) <= 1
+                            && isLineShortHold(plainSeen, contextSeen, hasPrev,
+                                    now, lineContinuousSinceMs,
+                                    prevVis == null ? 0 : prevVis)) {
+                        // 復帰直後の保留: 既読登録も読み上げもせず、
+                        // 2秒たって直前の発言が出そろってから判断する。
+                        // 確認スキャンで再評価できるよう安定待ち扱いにする。
+                        unstable++;
+                        continue;
+                    }
+                    boolean judgeRead = !belowDivider
+                            && countPlainOccurrences(kept, kind, plainHash) <= 1
+                            && isLineShortJudgeRead(plainSeen, contextSeen,
+                                    hasPrev, now, lineContinuousSinceMs,
+                                    prevVis == null ? 0 : prevVis);
+                    if (judgeRead) {
+                        diag(pkg, periodic ? "periodic" : "scan",
+                                "離れている間に届いた同じ短文として読む", block);
+                    } else if (isLineRepeatOccurrence(plainSeen, contextSeen,
                             msSinceVisible, centerYRatio(info, screenHeight),
                             lastScrollDirection, lineScanContinuous,
                             upScrollSinceVisible,
@@ -1863,7 +1965,13 @@ public class SelectionReadService extends AccessibilityService {
                     pb.kind = kind;
                     pb.media = isMedia;
                     // メディアのラベルは接頭辞関係で誤って引き継がない
-                    pb.firstSeenMs = isMedia ? now : inheritFirstSeen(block, now);
+                    if (isMedia) {
+                        pb.firstSeenMs = now;
+                        pb.lastGrowthMs = now;
+                        pb.remainderSinceMs = now;
+                    } else {
+                        inheritPending(pb, block, now);
+                    }
                     pb.sightings = 0;
                     pendingBlocks.put(hash, pb);
                 }
@@ -1871,19 +1979,38 @@ public class SelectionReadService extends AccessibilityService {
                 pb.lastSeenMs = now;
                 pb.sightings++;
                 if (info.bounds != null) pb.top = info.bounds.top;
-                boolean stable = pb.sightings >= 2
-                        && now - pb.firstSeenMs >= AUTO_STABLE_MIN_MS;
-                // 文末記号で終わる完成形らしいブロックは初出で即確定
-                // して開始を速める。ストリーミング途中で文の切れ目まで
-                // 読んでも、続きは完成形との差分だけをチェーン順に
-                // 後から読むため二重読みにはならない。
-                if (!stable && looksComplete(block)) {
-                    stable = true;
+                boolean stable;
+                boolean capped;
+                String confirmText = block;
+                boolean partial = false;
+                if (!isLine && !isMedia) {
+                    // Muse: 文末までを先に読み、残りは次の文末まで待つ。
+                    // 文の途中で切って読む回数を減らすため、成長中の
+                    // 残りは文末・静止・読点の条件を満たすまで確定しない。
+                    int already = alreadyReadPrefixLen(block);
+                    String remaining = block.substring(already);
+                    int confirmLen = museConfirmLength(remaining,
+                            now - pb.lastGrowthMs,
+                            now - pb.remainderSinceMs);
+                    stable = confirmLen > 0;
+                    capped = false;
+                    if (stable) {
+                        confirmText = block.substring(0, already + confirmLen);
+                        partial = confirmText.length() < block.length();
+                    }
+                } else {
+                    stable = pb.sightings >= 2
+                            && now - pb.firstSeenMs >= AUTO_STABLE_MIN_MS;
+                    // 文末記号で終わる完成形らしいブロックは初出で即確定
+                    // して開始を速める。
+                    if (!stable && looksComplete(block)) {
+                        stable = true;
+                    }
+                    capped = now - pb.firstSeenMs >= AUTO_STABLE_CAP_MS;
                 }
-                boolean capped = now - pb.firstSeenMs >= AUTO_STABLE_CAP_MS;
                 if (stable || capped) {
                     ReadyBlock rb = new ReadyBlock();
-                    rb.text = block;
+                    rb.text = confirmText;
                     rb.kind = kind;
                     rb.media = isMedia;
                     rb.batch = assignBatch(kind, now);
@@ -1891,8 +2018,17 @@ public class SelectionReadService extends AccessibilityService {
                     rb.firstSeenMs = pb.firstSeenMs;
                     rb.boundsLabel = boundsLabel(info, screenWidth);
                     ready.add(rb);
-                    markSeen(hash);
-                    markSeen(plainHash);
+                    if (!partial) {
+                        markSeen(hash);
+                        markSeen(plainHash);
+                    } else {
+                        // 残りはまだ読んでいないので全体を既読にしない。
+                        // 次のスキャンで残りの文末・静止を待って差分を読む。
+                        diag(pkg, periodic ? "periodic" : "scan",
+                                "文末まで先に読む(残り"
+                                        + (block.length() - confirmText.length())
+                                        + "字は次の文末待ち)", confirmText);
+                    }
                     if (isMedia) {
                         mediaSeenAtMs.put(hash, now);
                         diag(pkg, periodic ? "periodic" : "scan",
@@ -2385,6 +2521,47 @@ public class SelectionReadService extends AccessibilityService {
         return null;
     }
 
+    /**
+     * Museの未読の残りのうち、今読んでよい長さを返す（0=まだ待つ）。
+     * 文末（。！？!?や改行）までを先に読み、残りは次の文末まで待つ。
+     * 0.8秒伸びなければ残りも読む。文末が無いまま2秒たったら
+     * 「、」で切り、それも無ければ伸びが止まるまで待つ。
+     */
+    static int museConfirmLength(String remaining, long msSinceGrowth,
+                                 long msSinceRemainder) {
+        if (remaining == null || remaining.isEmpty()) return 0;
+        int boundary = -1;
+        for (int i = 0; i < remaining.length(); i++) {
+            char c = remaining.charAt(i);
+            if ("。！？!?\n".indexOf(c) >= 0) boundary = i + 1;
+        }
+        if (boundary > 0) {
+            // 文末直後の閉じ括弧等も同じ文に含める
+            while (boundary < remaining.length()
+                    && "」』）)]…".indexOf(remaining.charAt(boundary)) >= 0) {
+                boundary++;
+            }
+            return boundary;
+        }
+        if (msSinceGrowth >= 800) return remaining.length();
+        if (msSinceRemainder >= 2000) {
+            int comma = remaining.lastIndexOf('、');
+            if (comma > 0) return comma + 1;
+        }
+        return 0;
+    }
+
+    /** 直近に読んだ本文のうち、このブロックの接頭辞になっている長さ。 */
+    private int alreadyReadPrefixLen(String block) {
+        int best = 0;
+        for (ReadChain read : recentReadTexts) {
+            if (block.startsWith(read.text)) {
+                best = Math.max(best, read.text.length());
+            }
+        }
+        return best;
+    }
+
     /** 文末記号で終わる完成形らしいブロックか（安定確認の短縮用）。 */
     private boolean looksComplete(String block) {
         String t = block.trim();
@@ -2409,6 +2586,35 @@ public class SelectionReadService extends AccessibilityService {
             }
         }
         return first;
+    }
+
+    /**
+     * 成長したブロックの安定確認状態を引き継ぐ。初出と未読の残りの
+     * 開始時刻は旧候補から引き継ぎ、本文が伸びていれば最終成長時刻を
+     * 今にする（Museの文末待ち判定用）。
+     */
+    private void inheritPending(PendingBlock pb, String block, long now) {
+        pb.firstSeenMs = now;
+        pb.lastGrowthMs = now;
+        pb.remainderSinceMs = now;
+        Iterator<Map.Entry<String, PendingBlock>> it =
+                pendingBlocks.entrySet().iterator();
+        while (it.hasNext()) {
+            PendingBlock old = it.next().getValue();
+            if (!old.media
+                    && (block.startsWith(old.text)
+                            || old.text.startsWith(block))) {
+                pb.firstSeenMs = Math.min(pb.firstSeenMs, old.firstSeenMs);
+                pb.remainderSinceMs = Math.min(pb.remainderSinceMs,
+                        old.remainderSinceMs > 0
+                                ? old.remainderSinceMs : old.firstSeenMs);
+                if (block.length() == old.text.length()
+                        && old.lastGrowthMs > 0) {
+                    pb.lastGrowthMs = old.lastGrowthMs;
+                }
+                it.remove();
+            }
+        }
     }
 
     /** 一時的に画面から消えた安定確認待ち候補を一定時間で捨てる。 */
@@ -2784,10 +2990,25 @@ public class SelectionReadService extends AccessibilityService {
             String text = flatten(node.getText());
             String desc = flatten(node.getContentDescription());
             String best = desc.length() > text.length() ? desc : text;
+            // LINEの画面下部ボタン（「カメラ」「音声メッセージ」等）は
+            // 説明文だけのボタンで、未読区切りより下にあると発言として
+            // 読まれてしまう。getText() が空でクラス名が Button で
+            // 終わるノード（ImageButton 等）は発言対象から外す。
+            // 実機のボタンがこの形かは未確認のため、診断に1回だけ残す。
+            String nodeClass = node.getClassName() != null
+                    ? node.getClassName().toString() : "";
+            boolean buttonDescOnly = isLine && text.isEmpty()
+                    && nodeClass.endsWith("Button");
+            if (buttonDescOnly && !desc.isEmpty()) {
+                lineButtonExcludedThisScan.add(desc + " (" + nodeClass + ")");
+            }
             // LINEのテキストなしメディア（画像/スタンプ等）はラベルで読む。
             // キャプション等の本文があるノードは通常テキストとして扱う。
-            String[] media = isLine
+            // ボタンはメディア判定でも拾わない。子孫の本文は通常どおり
+            // 集める（ボタン内のラベル等）。
+            String[] media = isLine && !buttonDescOnly
                     ? detectLineMedia(node, text, desc, nodeBounds) : null;
+            if (buttonDescOnly) best = "";
             if (media != null) {
                 BlockInfo info = new BlockInfo();
                 info.text = media[0];
@@ -2853,7 +3074,8 @@ public class SelectionReadService extends AccessibilityService {
                 if (prev == null || leftOf(info) < leftOf(prev)) {
                     out.put(key, info);
                 }
-            } else if (!desc.isEmpty() && desc.length() < Math.max(minChars, 20)) {
+            } else if (!buttonDescOnly && !desc.isEmpty()
+                    && desc.length() < Math.max(minChars, 20)) {
                 // 短い contentDescription は送信者ヒントの可能性があるので
                 // 子孫へ引き継ぐ（例: "You sent" のようなラベル）
                 hint = ancestorHint.isEmpty() ? desc : ancestorHint + " / " + desc;

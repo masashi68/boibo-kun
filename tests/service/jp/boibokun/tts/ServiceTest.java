@@ -798,8 +798,11 @@ public class ServiceTest {
         check(spoken().isEmpty(),
                 "fast-noncomplete not spoken immediately: " + spoken());
         settle(500);
+        check(spoken().isEmpty(),
+                "fast-noncomplete still waiting before 0.8s quiet: " + spoken());
+        settle(600);
         check(countSpoken("これは文末記号のない長い返信の文章なのだ") == 1,
-                "fast-noncomplete spoken after brief stability check");
+                "fast-noncomplete spoken after 0.8s quiet");
     }
 
     // v0.6.11: LINE新着も収集待ち短縮で早く読み始める
@@ -972,6 +975,104 @@ public class ServiceTest {
                 "title-unavailable later new read");
     }
 
+
+    // 離れている間に前にも来た短文が再び届いたら読む（一覧／別アプリ）
+    static void repeatWhileAway(boolean viaList) throws Exception {
+        freshService();
+        lineScreen("ぼよーん", new String[][]{
+                {"明日の集合は駅前でお願いします", "0"},
+                {"了解です", "0"}});
+        settle(3000);
+        check(spoken().isEmpty(), "away-repeat baseline viaList=" + viaList);
+        if (viaList) {
+            lineListScreen();
+        } else {
+            otherApp();
+        }
+        settle(20000);
+        // 前の「了解です」は画面外。離れている間に新しい「了解です」が
+        // 別の直前発言の後に届いた形で同じトークを開く。
+        lineScreen("ぼよーん", new String[][]{
+                {"明日の集合は駅前でお願いします", "0"},
+                {"資料を送りました", "0"},
+                {"了解です", "0"}});
+        settle(1000);
+        check(countSpoken("了解です") == 0,
+                "away-repeat held within 2s viaList=" + viaList
+                        + ": " + spoken());
+        settle(3000);
+        check(countSpoken("了解です") == 1,
+                "away-repeat read after 2s judge viaList=" + viaList
+                        + ": " + spoken());
+        check(countSpoken("資料を送りました") == 1,
+                "away-repeat prev message read viaList=" + viaList);
+    }
+
+    // 未読区切りと下部ボタンがある画面では未読だけ読む
+    static void unreadDividerWithButtons() throws Exception {
+        freshService();
+        lineScreenWithBack("山田さん", new String[][]{
+                {"山田さんの過去の発言です", "0"}});
+        settle(3000);
+        check(spoken().isEmpty(), "divider-buttons first talk baseline");
+        lineListScreen();
+        settle(2000);
+        AccessibilityNodeInfo root = node(LINE, "", 0, 0, 1080, 2400);
+        root.children.add(descNode(LINE, "戻る", 20, 60, 140, 160));
+        root.children.add(node(LINE, "佐藤さん", 150, 70, 700, 150));
+        root.children.add(node(LINE, "ここから未読メッセージ", 300, 320, 800, 390));
+        root.children.add(node(LINE, "未読の発言その一です", 160, 490, 820, 600));
+        root.children.add(node(LINE, "未読の発言その二です", 160, 660, 820, 770));
+        AccessibilityNodeInfo camera =
+                descNode(LINE, "カメラ", 40, 2150, 180, 2250);
+        camera.className = "android.widget.ImageButton";
+        root.children.add(camera);
+        AccessibilityNodeInfo voice =
+                descNode(LINE, "音声メッセージ", 200, 2150, 340, 2250);
+        voice.className = "android.widget.ImageButton";
+        root.children.add(voice);
+        AccessibilityNodeInfo send =
+                descNode(LINE, "送信", 900, 2150, 1040, 2250);
+        send.className = "android.widget.Button";
+        root.children.add(send);
+        AccessibilityService.root = root;
+        event(LINE);
+        settle(4000);
+        check(spoken().equals(Arrays.asList(
+                        "未読の発言その一です", "未読の発言その二です")),
+                "divider-buttons only unread read: " + spoken());
+        String diag = diagLog();
+        check(diag.contains("ボタン説明文として除外 カメラ "
+                        + "(android.widget.ImageButton)")
+                        && diag.contains("ボタン説明文として除外 音声メッセージ "
+                                + "(android.widget.ImageButton)"),
+                "divider-buttons diag shows excluded buttons: " + diag);
+    }
+
+    // Muse返信が少しずつ伸びても文の途中で切れず、全文を順番どおり読む
+    static void museStreamingSentenceBoundary() throws Exception {
+        freshService();
+        museScreen("過去の返信なのだ。これは既読登録だけされるはずなのだ。");
+        settle(2000);
+        check(spoken().isEmpty(), "muse-stream baseline");
+        String full = "設定ファイルの読み込み方法を説明するのだ。"
+                + "まず場所を確認するのだ。"
+                + "次に中身を開いて設定を変えるのだ。";
+        for (int len = 2; len <= full.length(); len += 2) {
+            museScreen("過去の返信なのだ。これは既読登録だけされるはずなのだ。",
+                    full.substring(0, len));
+            settle(80);
+        }
+        museScreen("過去の返信なのだ。これは既読登録だけされるはずなのだ。",
+                full);
+        settle(2000);
+        check(spoken().equals(Arrays.asList(
+                        "設定ファイルの読み込み方法を説明するのだ。",
+                        "まず場所を確認するのだ。",
+                        "次に中身を開いて設定を変えるのだ。")),
+                "muse-stream sentences only, in order, no dup: " + spoken());
+    }
+
     public static void main(String[] args) throws Exception {
         callTest(15000);
         callTest(40000);
@@ -1004,6 +1105,10 @@ public class ServiceTest {
         newThenOwnReply();
         returnStagedSeenShort();
         titleUnavailableSecondTalk();
+        repeatWhileAway(true);
+        repeatWhileAway(false);
+        unreadDividerWithButtons();
+        museStreamingSentenceBoundary();
         longGrowing();
         System.out.println("ALL PASS (service)");
     }

@@ -47,6 +47,7 @@ methods = [extract(n) for n in
             "isPreviewOnlyBlock", "cleanForReading", "cardUiReason",
             "splitForQueue", "compareOrder", "shouldRequeueFocus",
             "focusRetryDelayMs", "lineSeenKey", "isLineRepeatOccurrence",
+            "isLineShortHold", "isLineShortJudgeRead", "museConfirmLength",
             "commonPrefixLen", "fuzzyPrefixLen", "lineUiReason",
             "quoteStripCandidate"]]
 consts = "\n".join(re.findall(r"static final int AUTO_\w+ = [0-9_]+;", SRC))
@@ -136,6 +137,35 @@ public class T {
               "C context-seen staged return is not repeat");
         check(!isLineRepeatOccurrence(true, false, 60000, 0.8f, 0, false, false, 1000, 2000),
               "C plain-seen staged return is not repeat");
+
+        // 復帰直後の短文保留と2秒後の判断
+        check(isLineShortHold(true, false, true, 3000, 2000, 1000),
+              "hold plain-seen context-unseen within 2s");
+        check(!isLineShortHold(true, false, false, 3000, 2000, 1000),
+              "hold no-prev not held");
+        check(!isLineShortHold(true, true, true, 3000, 2000, 1000),
+              "hold context-seen not held");
+        check(isLineShortJudgeRead(true, false, true, 4000, 2000, 1000),
+              "judge read after 2s with prev visible");
+        check(!isLineShortJudgeRead(true, true, true, 4000, 2000, 1000),
+              "judge context-seen not read");
+        check(!isLineShortJudgeRead(true, false, false, 4000, 2000, 1000),
+              "judge no-prev not read");
+
+        // Muse文末待ち: 文末まで先に読み、残りは待つ
+        check(museConfirmLength("設定ファイルの読み込み方法を説明するのだ。まず場", 0, 0)
+                == "設定ファイルの読み込み方法を説明するのだ。".length(),
+              "muse confirm up to sentence end");
+        check(museConfirmLength("設定ファイルの読み込み方法", 0, 0) == 0,
+              "muse mid-sentence waits");
+        check(museConfirmLength("設定ファイルの読み込み方法", 800, 0)
+                == "設定ファイルの読み込み方法".length(),
+              "muse quiet 0.8s reads remainder");
+        check(museConfirmLength("設定ファイルの読み込み方法は、まず場所を", 0, 2000)
+                == "設定ファイルの読み込み方法は、".length(),
+              "muse comma cut after 2s");
+        check(museConfirmLength("設定ファイルの読み込み方法はまず場所を", 0, 5000) == 0,
+              "muse no comma waits for growth stop");
 
         // E: フォーカス失敗の再キュー判定（実経路はサービス実動テスト）
         check(shouldRequeueFocus(true, true), "E requeue decision");
