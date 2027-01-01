@@ -3,8 +3,12 @@ import android.content.Context;
 import java.util.*;
 class MainActivity {}
 class StatusWidgetProvider { static void refresh(Context c) {} }
-class VoiceCatalog { static class Entry {} }
-class VoicePrefs { static int speedPercent(Context c){return 100;} }
+class VoiceCatalog { static class Entry { int styleId = 3; } }
+class VoicePrefs {
+    static int speedPercent(Context c){return 100;}
+    static VoiceCatalog.Entry selectedEntry(Context c){
+        return new VoiceCatalog.Entry(); }
+}
 class BoiboTtsService {
     static List<String> splitSentences(String text){
         List<String> out=new ArrayList<>();

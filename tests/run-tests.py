@@ -48,6 +48,7 @@ methods = [extract(n) for n in
             "splitForQueue", "compareOrder", "shouldRequeueFocus",
             "focusRetryDelayMs", "lineSeenKey", "isLineRepeatOccurrence",
             "isLineShortHold", "isLineShortJudgeRead", "museConfirmLength",
+            "museIdleLength",
             "commonPrefixLen", "fuzzyPrefixLen", "lineUiReason",
             "quoteStripCandidate"]]
 consts = "\n".join(re.findall(r"static final int AUTO_\w+ = [0-9_]+;", SRC))
@@ -167,6 +168,20 @@ public class T {
         check(museConfirmLength("設定ファイルの読み込み方法はまず場所を", 0, 5000) == 0,
               "muse no comma waits for growth stop");
 
+        // アイドル時（何も再生しておらずキュー空）は「、」でもすぐ読む
+        check(museIdleLength("これは長い返信の最初の部分で、次を", 0)
+                == "これは長い返信の最初の部分で、".length(),
+              "idle comma starts immediately");
+        check(museIdleLength("短い、次を説明しているところ", 0) == 0,
+              "idle comma under 8 chars waits");
+        check(museIdleLength("区切りのない長い返信の文章なのだ", 299) == 0,
+              "idle no-comma waits before 0.3s quiet");
+        check(museIdleLength("区切りのない長い返信の文章なのだ", 300)
+                == "区切りのない長い返信の文章なのだ".length(),
+              "idle no-comma reads after 0.3s quiet");
+        check(museIdleLength("文末のある返信なのだ。続きは", 5000) == 0,
+              "idle sentence end defers to sentence rule");
+
         // E: フォーカス失敗の再キュー判定（実経路はサービス実動テスト）
         check(shouldRequeueFocus(true, true), "E requeue decision");
         check(focusRetryDelayMs(1) == 5000 && focusRetryDelayMs(2) == 10000
@@ -264,8 +279,11 @@ public class AudioFocusRequest {
 """,
 "android/media/AudioTrack.java": """
 package android.media;
+import java.util.*;
 public class AudioTrack {
     public static final int MODE_STREAM = 1;
+    public static final List<String> SPOKEN =
+            Collections.synchronizedList(new ArrayList<>());
     public static int getMinBufferSize(int r, int c, int e) { return 4096; }
     public static class Builder {
         public Builder setAudioAttributes(AudioAttributes a) { return this; }
@@ -275,7 +293,11 @@ public class AudioTrack {
         public AudioTrack build() { return new AudioTrack(); }
     }
     public void play() {}
-    public int write(byte[] b, int off, int len) { return len; }
+    public int write(byte[] b, int off, int len) {
+        String s = jp.boibokun.tts.VoicevoxEngine.sentenceForPcmLength(len);
+        if (s != null) SPOKEN.add(s);
+        return len;
+    }
     public int getPlaybackHeadPosition() { return Integer.MAX_VALUE; }
     public void setVolume(float v) {}
     public void pause() {}
@@ -287,9 +309,12 @@ public class AudioTrack {
 package jp.boibokun.tts;
 import android.content.Context;
 import java.util.*;
-class VoiceCatalog { static class Entry {} }
+class VoiceCatalog { static class Entry { int styleId = 3; } }
 class VoicePrefs {
     static int speedPercent(Context c) { return 100; }
+    static VoiceCatalog.Entry selectedEntry(Context c) {
+        return new VoiceCatalog.Entry();
+    }
 }
 class BoiboTtsService {
     static List<String> splitSentences(String text) {
@@ -300,17 +325,40 @@ class BoiboTtsService {
         return out;
     }
 }
-class VoicevoxEngine {
+""",
+"jp/boibokun/tts/VoicevoxEngine.java": """
+package jp.boibokun.tts;
+import android.content.Context;
+import java.util.*;
+public class VoicevoxEngine {
     static final int SAMPLE_RATE = 24000;
     static volatile long synthSleepMs = 0;
+    // 合成を開始した順（優先順位の確認用）と、PCM長→文の対応
+    static final List<String> SYNTH_ORDER =
+            Collections.synchronizedList(new ArrayList<>());
+    private static final List<String> REGISTRY =
+            Collections.synchronizedList(new ArrayList<>());
+    // 1回だけ失敗させる文（先読み失敗→作り直しの確認用）
+    static final Set<String> FAIL_ONCE =
+            Collections.synchronizedSet(new HashSet<>());
     static VoicevoxEngine get(Context c) { return new VoicevoxEngine(); }
     byte[] synthesizePcm(String t, int r, int p) throws Exception {
+        SYNTH_ORDER.add(t);
         if (synthSleepMs > 0) Thread.sleep(synthSleepMs);
-        return new byte[4800];
+        if (FAIL_ONCE.remove(t)) throw new Exception("synth failed once");
+        int idx;
+        synchronized (REGISTRY) { idx = REGISTRY.size(); REGISTRY.add(t); }
+        return new byte[10000 + idx * 2];
     }
     byte[] synthesizePcmForEntry(String t, int r, int p,
             VoiceCatalog.Entry e) throws Exception {
         return synthesizePcm(t, r, p);
+    }
+    public static String sentenceForPcmLength(int len) {
+        int idx = (len - 10000) / 2;
+        synchronized (REGISTRY) {
+            return idx >= 0 && idx < REGISTRY.size() ? REGISTRY.get(idx) : null;
+        }
     }
 }
 """,
@@ -362,6 +410,91 @@ public class PlayerTest {
         CountDownLatch latch3 = new CountDownLatch(1);
         p2.start("もう一度の試聴なのだ。", null, e -> latch3.countDown());
         check(latch3.await(10, TimeUnit.SECONDS), "preview second run callback");
+
+        // 先読み: 今の再生の全文が先に合成され、次項目の最初の文は
+        // その後で合成される。次startでは合成待ちがほぼ0msになる。
+        VoicevoxEngine.synthSleepMs = 200;
+        VoicevoxEngine.SYNTH_ORDER.clear();
+        android.media.AudioTrack.SPOKEN.clear();
+        String[] cur = {"今の文その一なのだ。", "今の文その二なのだ。",
+                "今の文その三なのだ。", "今の文その四なのだ。",
+                "今の文その五なのだ。"};
+        CountDownLatch latch4 = new CountDownLatch(1);
+        TextPlayer p3 = new TextPlayer(ctx, e -> latch4.countDown());
+        p3.start(String.join("", cur));
+        Thread.sleep(50);
+        p3.prefetch("次の項目の最初の文なのだ。次の項目の二文目なのだ。");
+        check(latch4.await(15, TimeUnit.SECONDS), "prefetch current done");
+        java.util.List<String> order =
+                new java.util.ArrayList<>(VoicevoxEngine.SYNTH_ORDER);
+        check(order.size() >= 6
+                        && order.subList(0, 5).equals(java.util.Arrays.asList(cur))
+                        && order.get(5).equals("次の項目の最初の文なのだ。"),
+                "prefetch current sentences synthesized first: " + order);
+        // 実機では最後の文の再生中に先読みが終わる。スタブは再生が
+        // 即終わるので、その分だけ待ってから次を開始する。
+        Thread.sleep(300);
+        AtomicLong nextSynthMs = new AtomicLong(-1);
+        CountDownLatch latch5 = new CountDownLatch(1);
+        p3.start("次の項目の最初の文なのだ。次の項目の二文目なのだ。", null,
+                new TextPlayer.Listener() {
+                    public void onPlaybackStarted(long synthMs) {
+                        nextSynthMs.set(synthMs);
+                    }
+                    public void onDone(Exception e) { latch5.countDown(); }
+                });
+        check(latch5.await(15, TimeUnit.SECONDS), "prefetch next done");
+        check(nextSynthMs.get() >= 0 && nextSynthMs.get() < 100,
+                "prefetch next starts with ~0ms synth wait: "
+                        + nextSynthMs.get());
+        check(android.media.AudioTrack.SPOKEN.contains("次の項目の最初の文なのだ。")
+                        && android.media.AudioTrack.SPOKEN.contains("次の項目の二文目なのだ。"),
+                "prefetch next spoken in full");
+
+        // 先読みした文と違う文を始めたら、先読みは捨てて正しく読む
+        VoicevoxEngine.synthSleepMs = 100;
+        android.media.AudioTrack.SPOKEN.clear();
+        CountDownLatch latch6 = new CountDownLatch(1);
+        TextPlayer p4 = new TextPlayer(ctx, e -> latch6.countDown());
+        p4.start("今の文なのだ。");
+        p4.prefetch("先読みした文なのだ。");
+        check(latch6.await(15, TimeUnit.SECONDS), "prefetch-diff current done");
+        Thread.sleep(250);
+        CountDownLatch latch7 = new CountDownLatch(1);
+        AtomicReference<Exception> err7 = new AtomicReference<>();
+        p4.start("違う文なのだ。", null,
+                e -> { err7.set(e); latch7.countDown(); });
+        check(latch7.await(15, TimeUnit.SECONDS), "prefetch-diff next done");
+        check(err7.get() == null
+                        && android.media.AudioTrack.SPOKEN.contains("違う文なのだ。")
+                        && !android.media.AudioTrack.SPOKEN.contains("先読みした文なのだ。"),
+                "prefetch-diff reads actual sentence: "
+                        + android.media.AudioTrack.SPOKEN);
+
+        // 先読みが失敗していたら、その文だけ作り直して読む
+        android.media.AudioTrack.SPOKEN.clear();
+        VoicevoxEngine.FAIL_ONCE.add("失敗する先読みの文なのだ。");
+        CountDownLatch latch8 = new CountDownLatch(1);
+        TextPlayer p5 = new TextPlayer(ctx, e -> latch8.countDown());
+        p5.start("今の文その二なのだ。");
+        p5.prefetch("失敗する先読みの文なのだ。");
+        check(latch8.await(15, TimeUnit.SECONDS), "prefetch-fail current done");
+        Thread.sleep(250);
+        CountDownLatch latch9 = new CountDownLatch(1);
+        AtomicReference<Exception> err9 = new AtomicReference<>();
+        p5.start("失敗する先読みの文なのだ。", null,
+                e -> { err9.set(e); latch9.countDown(); });
+        check(latch9.await(15, TimeUnit.SECONDS), "prefetch-fail next done");
+        check(err9.get() == null
+                        && android.media.AudioTrack.SPOKEN.contains("失敗する先読みの文なのだ。"),
+                "prefetch-fail rebuilt and read");
+
+        // shutdown後の先読みで例外にならない
+        TextPlayer p6 = new TextPlayer(ctx, e -> {});
+        p6.shutdown();
+        p6.prefetch("終了後の先読みなのだ。");
+        check(true, "prefetch after shutdown does not throw");
+        VoicevoxEngine.synthSleepMs = 0;
         System.out.println("ALL PASS (player)");
     }
 }

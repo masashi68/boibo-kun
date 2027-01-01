@@ -111,6 +111,10 @@ public class SelectionReadService extends AccessibilityService {
     // トーク名判定だけの別枠（直近5行）。通常診断12行から押し出されても
     // 実機で確認できるようにする。本文・トーク名自体は残さない。
     static final String DIAG_TALK_LOG_KEY = "talk_log";
+    // Museの「再生開始」だけの別枠（直近5行）。通常診断が対象外
+    // パッケージ等で埋まっても、初出からの時間と遅れの内訳・文字数を
+    // 実機で確認できるようにする。本文は残さない。
+    static final String DIAG_PLAY_LOG_KEY = "play_log";
     // アプリ更新でユーザー補助がオフにされた場合の検知・案内用。
     // アプリ自身では再有効化できないため、通知とメイン画面警告で
     // 1タップで設定へ戻れるようにする。
@@ -191,6 +195,7 @@ public class SelectionReadService extends AccessibilityService {
     }
     private static final int DIAG_MAX_LINES = 12;
     private static final int DIAG_TALK_MAX_LINES = 5;
+    private static final int DIAG_PLAY_MAX_LINES = 5;
     // LINEトーク表示直後の既読登録は、段階表示が落ち着くまで続ける。
     // 未知ブロックが出なくなって2秒、最長6秒。開いて約2秒以内に
     // 届いた新着は過去分と区別できないため読まない（説明書に明記）。
@@ -229,7 +234,10 @@ public class SelectionReadService extends AccessibilityService {
     // （museConfirmLength）。0.8秒伸びなければ残りも読み、文末が
     // 無いまま2秒たったら「、」で切り、それも無ければ伸びが
     // 止まるまで待つ。続きは差分だけをチェーン順に読むため
-    // 二重読みにはならない。
+    // 二重読みにはならない。ただし何も再生しておらず待ち行列も
+    // 空のときは、読み始めを速くするため「、」（8文字以上たまった
+    // 所）でもすぐ読み始め、区切りが無ければ0.3秒伸びなかった
+    // 時点で読む（museIdleLength）。再生中は文末待ちのまま。
     private static final long AUTO_CONFIRM_MS = 150;
     private static final long AUTO_STABLE_MIN_MS = 150;
     private static final long AUTO_STABLE_CAP_MS = 2000;
@@ -731,8 +739,11 @@ public class SelectionReadService extends AccessibilityService {
     };
     private int baselineRetries = 0;
     private int rootFailRetries = 0; // root取得失敗時の短い再試行（上限あり）
-    private String lastDiagSkipPackage;
-    private long lastDiagSkipAtMs = 0;
+    // 「対象外パッケージ」等の診断間引き（パッケージ→最後に残した時刻）。
+    // アプリごとに60秒に1回まで。2つのアプリが交互に来ても間引きが
+    // 効き、Museの記録が押し出されないようにする。
+    private final java.util.HashMap<String, Long> lastDiagSkipAt =
+            new java.util.HashMap<>();
     private android.content.SharedPreferences.OnSharedPreferenceChangeListener prefsListener;
 
     @Override
@@ -753,12 +764,19 @@ public class SelectionReadService extends AccessibilityService {
                     if (block == null) return;
                     autoPlaybackDiagBlock = null;
                     long elapsed = Math.max(0, nowMs() - block.firstSeenMs);
-                    diagForKind(block.kind, lastWindowPackage, "scan",
-                            "再生開始 初出から" + elapsed + "ms 内訳 前項目待ち"
-                                    + block.playbackWaitMs + "ms 合成" + synthMs
-                                    + "ms 順序待ち" + block.orderWaitMs + "ms "
-                                    + block.boundsLabel + " top=" + block.top
-                                    + " 残キュー " + queueOrderLabel(), block.text);
+                    if (KIND_MUSE.equals(block.kind)) {
+                        // Museの再生開始は別枠（直近5行）に、初出からの
+                        // 時間と遅れの内訳・文字数だけ残す。本文は残さない。
+                        appendPlayDiag(elapsed, block, synthMs);
+                    } else {
+                        diagForKind(block.kind, lastWindowPackage, "scan",
+                                "再生開始 初出から" + elapsed + "ms 内訳 前項目待ち"
+                                        + block.playbackWaitMs + "ms 合成" + synthMs
+                                        + "ms 順序待ち" + block.orderWaitMs + "ms "
+                                        + block.boundsLabel + " top=" + block.top
+                                        + " 残キュー " + queueOrderLabel(),
+                                block.text);
+                    }
                 });
             }
 
@@ -935,7 +953,13 @@ public class SelectionReadService extends AccessibilityService {
                         // LINEで上方向（過去へ）スクロールしたら
                         // 「過去を閲覧中」にする。閲覧中に見えた発言は
                         // 読まず既読登録だけし、末尾は更新しない。
-                        if (LINE_PACKAGE.equalsIgnoreCase(pkg)) {
+                        // スクロール位置が取れるときだけ有効にする
+                        // （取れないと最下部で解除できず、黙ったままに
+                        // なることがあるため）。
+                        if (LINE_PACKAGE.equalsIgnoreCase(pkg)
+                                && ((fromIndex >= 0 && toIndex >= 0
+                                        && event.getItemCount() > 0)
+                                    || (maxScrollY > 0 && scrollY >= 0))) {
                             lineBrowsingPast = true;
                         }
                     }
@@ -1105,12 +1129,37 @@ public class SelectionReadService extends AccessibilityService {
         return pkg;
     }
 
-    /** 頻発する「対象外／スイッチオフ」はパッケージ変化時か10秒に1回だけ記録。 */
+    /**
+     * Museの「再生開始」を別枠（直近5行）に残す。初出からの時間、
+     * 前項目待ち・合成・順序待ちの内訳と文字数だけ。本文は残さない。
+     */
+    private void appendPlayDiag(long elapsedMs, QueuedBlock block, long synthMs) {
+        String time = new java.text.SimpleDateFormat("HH:mm:ss", Locale.US)
+                .format(new java.util.Date());
+        String line = time + " 再生開始 初出から" + elapsedMs
+                + "ms 内訳 前項目待ち" + block.playbackWaitMs
+                + "ms 合成" + synthMs
+                + "ms 順序待ち" + block.orderWaitMs + "ms "
+                + block.text.length() + "字";
+        android.content.SharedPreferences prefs =
+                getSharedPreferences(DIAG_PREFS, MODE_PRIVATE);
+        String old = prefs.getString(DIAG_PLAY_LOG_KEY, "");
+        String[] lines = old.isEmpty() ? new String[0] : old.split("\n");
+        StringBuilder log = new StringBuilder(line);
+        for (int i = 0; i < lines.length && i < DIAG_PLAY_MAX_LINES - 1; i++) {
+            log.append('\n').append(lines[i]);
+        }
+        prefs.edit().putString(DIAG_PLAY_LOG_KEY, log.toString()).apply();
+        Log.i(TAG, "auto-diag-play " + line);
+    }
+
+    /** 頻発する「対象外／スイッチオフ」はアプリごとに60秒に1回だけ記録。 */
     private void diagSkip(String pkg, String eventKind, String result) {
         long now = nowMs();
-        if (pkg.equals(lastDiagSkipPackage) && now - lastDiagSkipAtMs < 10_000) return;
-        lastDiagSkipPackage = pkg;
-        lastDiagSkipAtMs = now;
+        Long last = lastDiagSkipAt.get(pkg);
+        if (last != null && now - last < 60_000) return;
+        if (lastDiagSkipAt.size() > 50) lastDiagSkipAt.clear();
+        lastDiagSkipAt.put(pkg, now);
         diag(pkg, eventKind, result, null);
     }
 
@@ -1278,6 +1327,7 @@ public class SelectionReadService extends AccessibilityService {
                 currentAutoBlock = head;
                 finalizeQueuedWaits(head, now);
                 startAutoRead(head.text);
+                prefetchNextAuto();
             } else {
                 tryStartQueuedAutoRead();
             }
@@ -2087,6 +2137,16 @@ public class SelectionReadService extends AccessibilityService {
                     int confirmLen = museConfirmLength(remaining,
                             now - pb.lastGrowthMs,
                             now - pb.remainderSinceMs);
+                    if (currentAutoBlock == null && pendingAutoQueue.isEmpty()
+                            && (player == null || !player.isPlaying())) {
+                        // 何も再生しておらず待ち行列も空なら、読み始めを
+                        // 速くする。「、」でもすぐ読み始め、区切りが
+                        // 無ければ0.3秒伸びなかった時点で読む。続きは
+                        // 差分だけを順番に読むため二重読みにはならない。
+                        int first = museIdleLength(remaining,
+                                now - pb.lastGrowthMs);
+                        if (first > 0) confirmLen = first;
+                    }
                     stable = confirmLen > 0;
                     capped = false;
                     if (stable) {
@@ -2646,6 +2706,22 @@ public class SelectionReadService extends AccessibilityService {
         return 0;
     }
 
+    /**
+     * 何も再生しておらず待ち行列も空のときの、Museの未読の残りの
+     * うち今読んでよい長さ（0=文末規則に任せる／まだ待つ）。
+     * 「、」（8文字以上たまった所）でもすぐ読み始め、区切りが
+     * 無ければ0.3秒伸びなかった時点で残り全部を読む。
+     */
+    static int museIdleLength(String r, long msSinceGrowth) {
+        if (r == null || r.isEmpty()) return 0;
+        for (int i = 0; i < r.length(); i++) {
+            if ("。！？!?".indexOf(r.charAt(i)) >= 0) return 0; // 文末規則に任せる
+        }
+        int k = r.lastIndexOf('、');
+        if (k + 1 >= 8) return k + 1;
+        return msSinceGrowth >= 300 ? r.length() : 0;
+    }
+
     /** 直近に読んだ本文のうち、このブロックの接頭辞になっている長さ。 */
     private int alreadyReadPrefixLen(String block) {
         int best = 0;
@@ -2939,6 +3015,7 @@ public class SelectionReadService extends AccessibilityService {
             }
             pendingAutoQueue.add(item);
             sortPendingQueue();
+            prefetchNextAuto();
             if (pendingAutoQueue.size() > AUTO_QUEUE_MAX) {
                 // 連結先が無い場合は上限を超えても破棄しない。既読登録
                 // 済みのブロックを捨てると二度と読まれないため。
@@ -3006,6 +3083,18 @@ public class SelectionReadService extends AccessibilityService {
         currentAutoBlock = head;
         finalizeQueuedWaits(head, now);
         startAutoRead(head.text);
+        prefetchNextAuto();
+    }
+
+    /**
+     * 再生中に、待ち行列先頭の最初の文を先読み合成しておく。
+     * 項目の切り替わりで合成待ちの無音が出ないようにするため。
+     * 今の再生の文が常に優先される（TextPlayer側で保証）。
+     */
+    private void prefetchNextAuto() {
+        if (player != null && player.isPlaying() && !pendingAutoQueue.isEmpty()) {
+            player.prefetch(pendingAutoQueue.get(0).text);
+        }
     }
 
     /** キュー待ちの内訳（順序待ち・フォーカス待ち・前項目待ち）を確定する。 */

@@ -64,6 +64,7 @@ class TextPlayer {
         volatile boolean userStopped = false;
         volatile AudioTrack track;
         volatile boolean ducked = false;
+        boolean allSubmitted = false; // lock で保護
         // focusRequest / focusAbandoned は this で同期して読み書きする
         AudioFocusRequest focusRequest;
         boolean focusAbandoned = false;
@@ -90,6 +91,79 @@ class TextPlayer {
     TextPlayer(Context context, Listener listener) {
         this.context = context.getApplicationContext();
         this.listener = listener;
+    }
+
+    // 次の項目の最初の文の先読み（lock で保護）。再生中に次項目の
+    // 最初の文を合成しておき、項目の切り替わりで無音にならないように
+    // する。今の再生の文を常に優先し、全文を合成に出し終えてから
+    // 先読みを合成に出す（flushPrefetch）。
+    private String prefetchSentence;
+    private String prefetchKey;
+    private Future<byte[]> prefetchFuture;
+
+    /**
+     * 次に読む項目の最初の文を先読み合成する。同じ文・同じ声・同じ
+     * 速度の先読みが既にあれば何もしない。別の先読みがあれば捨てる。
+     * 実際に合成に出すのは、今の再生の全文を出し終えてから。
+     */
+    void prefetch(String text) {
+        if (text == null) return;
+        List<String> sentences = BoiboTtsService.splitSentences(text);
+        if (sentences.isEmpty()) return;
+        String key = voiceKey(sentences.get(0), VoicePrefs.speedPercent(context));
+        synchronized (lock) {
+            if (key.equals(prefetchKey)) return;
+            if (prefetchFuture != null) prefetchFuture.cancel(false);
+            prefetchFuture = null;
+            prefetchKey = key;
+            prefetchSentence = sentences.get(0);
+        }
+        flushPrefetch();
+    }
+
+    private String voiceKey(String sentence, int speechRate) {
+        return speechRate + "|" + VoicePrefs.selectedEntry(context).styleId
+                + "|" + sentence;
+    }
+
+    /** 今の再生の全文を合成に出し終えていたら、先読みを合成に出す。 */
+    private void flushPrefetch() {
+        synchronized (lock) {
+            if (prefetchKey == null || prefetchFuture != null) return;
+            if (current != null && !current.allSubmitted) return;
+            final String sentence = prefetchSentence;
+            final int rate = VoicePrefs.speedPercent(context);
+            try {
+                prefetchFuture = synthExecutor.submit(() ->
+                        VoicevoxEngine.get(context)
+                                .synthesizePcm(sentence, rate, PITCH));
+            } catch (java.util.concurrent.RejectedExecutionException ignored) {
+                // shutdown 後。先読みは捨て、通常合成に任せる
+                prefetchKey = null;
+                prefetchSentence = null;
+            }
+        }
+    }
+
+    /**
+     * 先読み済み（または合成中）なら取り出す。違えば捨てる。
+     * start() の時点で同期的に取り出すこと。再生スレッド側で取り出すと、
+     * start 直後に次項目用に仕掛けた先読みを今の再生が誤って
+     * 捨ててしまう競合がある。声指定（試聴）の再生では先読みに触らない。
+     */
+    private Future<byte[]> takePrefetch(String sentence, int speechRate,
+                                        VoiceCatalog.Entry entry) {
+        if (entry != null) return null;
+        synchronized (lock) {
+            Future<byte[]> f = prefetchFuture;
+            boolean hit = f != null
+                    && voiceKey(sentence, speechRate).equals(prefetchKey);
+            if (f != null && !hit) f.cancel(false);
+            prefetchFuture = null;
+            prefetchKey = null;
+            prefetchSentence = null;
+            return hit ? f : null;
+        }
     }
 
     boolean isPlaying() {
@@ -126,6 +200,9 @@ class TextPlayer {
         }
         // 再生開始時点の設定速度を固定する（再生中の変更は次回から）
         int speechRate = VoicePrefs.speedPercent(context);
+        // 先読みはここで同期的に取り出す（次項目用の先読みを
+        // 再生スレッドが誤って捨てる競合を防ぐ）
+        Future<byte[]> ready = takePrefetch(sentences.get(0), speechRate, entry);
         Session session;
         synchronized (lock) {
             session = new Session(++latestSessionId, effective);
@@ -139,7 +216,7 @@ class TextPlayer {
                 stopSession(old);
             }
         }
-        new Thread(() -> playAll(session, sentences, speechRate, entry),
+        new Thread(() -> playAll(session, sentences, speechRate, entry, ready),
                 "boibokun-player").start();
     }
 
@@ -184,13 +261,15 @@ class TextPlayer {
     }
 
     private void playAll(Session session, List<String> sentences, int speechRate,
-                         VoiceCatalog.Entry entry) {
+                         VoiceCatalog.Entry entry, Future<byte[]> ready) {
         Exception error = null;
         long playStartedAtMs = System.currentTimeMillis();
         try {
             VoicevoxEngine engine = VoicevoxEngine.get(context);
-            // 最初の文の合成を先に投げ、AudioTrack生成と並行させる
-            Future<byte[]> next = submitSynth(engine, sentences.get(0), speechRate, entry);
+            // 最初の文は先読み済みならそれを使い、無ければ合成を先に
+            // 投げてAudioTrack生成と並行させる
+            Future<byte[]> next = ready != null ? ready
+                    : submitSynth(engine, sentences.get(0), speechRate, entry);
             int minBuf = AudioTrack.getMinBufferSize(
                     VoicevoxEngine.SAMPLE_RATE,
                     AudioFormat.CHANNEL_OUT_MONO,
@@ -222,9 +301,23 @@ class TextPlayer {
             for (int i = 0; i < sentences.size() && !session.stopRequested; i++) {
                 session.listener.onProgress(i, sentences.size());
                 // 合成が固まっても再生スレッドごと張り付かないよう上限を付ける
-                byte[] pcm = next.get(30, java.util.concurrent.TimeUnit.SECONDS);
+                byte[] pcm;
+                try {
+                    pcm = next.get(30, java.util.concurrent.TimeUnit.SECONDS);
+                } catch (java.util.concurrent.ExecutionException e) {
+                    if (i != 0 || ready == null) throw e;
+                    // 先読みが失敗していたら、その文だけ作り直す
+                    pcm = submitSynth(engine, sentences.get(0), speechRate, entry)
+                            .get(30, java.util.concurrent.TimeUnit.SECONDS);
+                }
                 if (i + 1 < sentences.size() && !session.stopRequested) {
                     next = submitSynth(engine, sentences.get(i + 1), speechRate, entry);
+                }
+                if (i + 2 >= sentences.size()) {
+                    // 今の再生の全文を合成に出し終えた。次項目の先読みを
+                    // 合成に出してよい（今の文が常に優先される）。
+                    synchronized (lock) { session.allSubmitted = true; }
+                    flushPrefetch();
                 }
                 if (!started) {
                     if (session.stopRequested) break;

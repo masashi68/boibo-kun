@@ -441,6 +441,8 @@ public class MainActivity extends Activity {
         String log = prefs.getString(SelectionReadService.DIAG_LOG_KEY, "");
         String talkLog = prefs.getString(
                 SelectionReadService.DIAG_TALK_LOG_KEY, "");
+        String playLog = prefs.getString(
+                SelectionReadService.DIAG_PLAY_LOG_KEY, "");
         String versionName = "";
         try {
             versionName = getPackageManager()
@@ -455,6 +457,8 @@ public class MainActivity extends Activity {
                 : log);
         text.append("\n\nトーク名判定（直近5行）\n")
                 .append(talkLog.isEmpty() ? "まだ記録がありません" : talkLog);
+        text.append("\n\nMuse再生開始（直近5行）\n")
+                .append(playLog.isEmpty() ? "まだ記録がありません" : playLog);
         autoDiag.setText(text.toString());
     }
 

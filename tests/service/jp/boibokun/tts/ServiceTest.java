@@ -95,7 +95,11 @@ public class ServiceTest {
 
     static String diagLog() {
         return SharedPreferences.get("auto_diag").getString("log", "")
-                + "\n" + talkDiagLog();
+                + "\n" + talkDiagLog() + "\n" + playDiagLog();
+    }
+
+    static String playDiagLog() {
+        return SharedPreferences.get("auto_diag").getString("play_log", "");
     }
 
     static String talkDiagLog() {
@@ -838,11 +842,17 @@ public class ServiceTest {
         check(spoken().equals(Arrays.asList(
                         "新しい返信なのだ。", "これは十分に長い文章なのだ。")),
                 "fast-complete spoken within 200ms: " + spoken());
-        check(diagLog().contains("再生開始 初出から")
-                        && diagLog().contains("内訳 前項目待ち")
-                        && diagLog().contains("合成")
-                        && diagLog().contains("順序待ち"),
-                "fast-complete diag keeps elapsed and breakdown");
+        check(playDiagLog().contains("再生開始 初出から")
+                        && playDiagLog().contains("内訳 前項目待ち")
+                        && playDiagLog().contains("合成")
+                        && playDiagLog().contains("順序待ち")
+                        && playDiagLog().contains("字"),
+                "fast-complete play diag keeps elapsed and breakdown: "
+                        + playDiagLog());
+        check(!playDiagLog().contains("新しい返信"),
+                "fast-complete play diag has no body text");
+        check(!normalDiagLog().contains("再生開始"),
+                "fast-complete playback start not in normal diag");
     }
 
     // v0.6.11: 途中で読み始めても続きは差分だけを順番に読み、二重読みしない
@@ -866,7 +876,7 @@ public class ServiceTest {
                 "fast-stream continuation diff only, in order: " + spoken());
     }
 
-    // v0.6.11: 文末記号のないブロックは即確定せず、短い安定確認後に読む
+    // v0.6.15: 文末記号のないブロックも、アイドル時は0.3秒静止で読む
     static void fastStartNonCompleteWaitsBriefly() throws Exception {
         freshService();
         museScreen("過去の返信なのだ。これは既読登録だけされるはずなのだ。");
@@ -877,11 +887,85 @@ public class ServiceTest {
         check(spoken().isEmpty(),
                 "fast-noncomplete not spoken immediately: " + spoken());
         settle(500);
-        check(spoken().isEmpty(),
-                "fast-noncomplete still waiting before 0.8s quiet: " + spoken());
-        settle(600);
         check(countSpoken("これは文末記号のない長い返信の文章なのだ") == 1,
-                "fast-noncomplete spoken after 0.8s quiet");
+                "fast-noncomplete spoken after 0.3s quiet (idle): " + spoken());
+    }
+
+    // v0.6.15: 長い返事が少しずつ伸びても、最初の「、」で読み始め、
+    // 全文が欠けも重複もなく順番どおり読まれる
+    static void museIdleCommaStreaming() throws Exception {
+        freshService();
+        museScreen("過去の返信なのだ。これは既読登録だけされるはずなのだ。");
+        settle(2000);
+        check(spoken().isEmpty(), "idle-comma baseline");
+        String full = "これは長い返信の最初の部分を説明しているところで、"
+                + "次の部分を詳しく説明しているところで、"
+                + "最後まで説明したのだ。";
+        for (int len = 3; len <= full.length(); len += 3) {
+            museScreen("過去の返信なのだ。これは既読登録だけされるはずなのだ。",
+                    full.substring(0, len));
+            settle(80);
+        }
+        museScreen("過去の返信なのだ。これは既読登録だけされるはずなのだ。",
+                full);
+        settle(3000);
+        List<String> sp = spoken();
+        check(!sp.isEmpty() && sp.get(0).endsWith("、"),
+                "idle-comma starts at first comma: " + sp);
+        check(String.join("", sp).equals(full),
+                "idle-comma full text in order, no dup: " + sp);
+    }
+
+    // v0.6.15: 対象外アプリ2つが交互に来ても間引きが効き、
+    // Museの再生開始診断（別枠）が残る
+    static void diagSkipAlternatingApps() throws Exception {
+        freshService();
+        museScreen("過去の返信なのだ。これは既読登録だけされるはずなのだ。");
+        settle(2000);
+        for (int i = 0; i < 6; i++) {
+            for (String pkg : new String[]{"com.example.a", "com.example.b"}) {
+                AccessibilityEvent e = new AccessibilityEvent();
+                e.type = AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED;
+                e.pkg = pkg;
+                service.onAccessibilityEvent(e);
+            }
+            settle(100);
+        }
+        check(countOccurrences(normalDiagLog(), "対象外パッケージ") == 2,
+                "diag-skip once per app within 60s: " + normalDiagLog());
+        museScreen("過去の返信なのだ。これは既読登録だけされるはずなのだ。",
+                "対象外イベントの後に届いた新しい返信なのだ。");
+        settle(2000);
+        check(countSpoken("対象外イベントの後に届いた新しい返信なのだ。") == 1,
+                "diag-skip later reply read");
+        check(playDiagLog().contains("再生開始 初出から"),
+                "diag-skip muse play diag remains: " + playDiagLog());
+    }
+
+    // v0.6.15: スクロール位置が取れない上方向スクロールでは
+    // 「過去を閲覧中」にしない（解除できず黙るのを防ぐ）
+    static void lineBrowsingNeedsScrollPosition() throws Exception {
+        freshService();
+        lineScreen("ぼよーん", new String[][]{
+                {"過去の発言です", "0"}});
+        settle(3000);
+        check(spoken().isEmpty(), "browsing-pos baseline");
+        // fromIndex の移動だけで方向は分かるが、toIndex/itemCount/
+        // scrollY が無く位置は取れない
+        for (int from : new int[]{10, 5}) {
+            AccessibilityEvent e = new AccessibilityEvent();
+            e.type = AccessibilityEvent.TYPE_VIEW_SCROLLED;
+            e.pkg = LINE;
+            e.fromIndex = from;
+            service.onAccessibilityEvent(e);
+        }
+        settle(3000); // 過去ログ判定の時間窓（2秒）を過ぎてから新着
+        lineScreen("ぼよーん", new String[][]{
+                {"過去の発言です", "0"},
+                {"位置なしスクロール後の新着です", "0"}});
+        settle(3000);
+        check(countSpoken("位置なしスクロール後の新着です") == 1,
+                "browsing-pos new read without scroll position: " + spoken());
     }
 
     // v0.6.11: LINE新着も収集待ち短縮で早く読み始める
@@ -1294,6 +1378,9 @@ public class ServiceTest {
         fastStartCompleteSentence();
         fastStartStreamingDiff();
         fastStartNonCompleteWaitsBriefly();
+        museIdleCommaStreaming();
+        diagSkipAlternatingApps();
+        lineBrowsingNeedsScrollPosition();
         fastStartLine();
         stagedTopDown();
         stagedBottomUp();
