@@ -24,7 +24,7 @@ unzip -oq app/libs/voicevoxcore-android-0.17.3.aar -d "$OUT/aar"
   -A app/src/main/assets \
   --java "$OUT/gen" \
   --min-sdk-version 26 --target-sdk-version 35 \
-  --version-code 32 --version-name 0.6.8 \
+  --version-code 33 --version-name 0.6.9 \
   "$OUT/res/res.zip"
 
 # Javaコンパイル

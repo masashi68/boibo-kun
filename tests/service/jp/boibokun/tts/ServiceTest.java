@@ -496,6 +496,47 @@ public class ServiceTest {
                 "onDone-race both replies read after notification");
     }
 
+    // 一覧に15秒いて同じトークへ戻っても既読短文を読み直さない
+    // （一覧画面のスキャンでLINE連続性判定が続いてしまう退行の防止）
+    static void listReturnNoNew() throws Exception {
+        freshService();
+        String[][] msgs = {
+                {"明日の集合は駅前でお願いします", "0"},
+                {"了解です", "0"},
+                {"15時でお願いします", "0"}};
+        lineScreen("ぼよーん", msgs);
+        settle(2000);
+        check(spoken().isEmpty(), "list-return baseline");
+        lineListScreen();
+        settle(15000);
+        check(spoken().isEmpty(), "list-return preview not read");
+        lineScreen("ぼよーん", msgs);
+        settle(3000);
+        check(spoken().isEmpty(), "list-return no re-read of seen short texts");
+    }
+
+    // 一覧に15秒いて同じトークへ戻り、新着1件だけ読む
+    static void listReturnOneNew() throws Exception {
+        freshService();
+        String[][] msgs = {
+                {"明日の集合は駅前でお願いします", "0"},
+                {"了解です", "0"},
+                {"15時でお願いします", "0"}};
+        lineScreen("ぼよーん", msgs);
+        settle(2000);
+        check(spoken().isEmpty(), "list-return-new baseline");
+        lineListScreen();
+        settle(15000);
+        lineScreen("ぼよーん", new String[][]{
+                {"明日の集合は駅前でお願いします", "0"},
+                {"了解です", "0"},
+                {"15時でお願いします", "0"},
+                {"新しい発言が届きました", "0"}});
+        settle(3000);
+        check(spoken().equals(Arrays.asList("新しい発言が届きました")),
+                "list-return-new only new read");
+    }
+
     public static void main(String[] args) throws Exception {
         callTest(15000);
         callTest(40000);
@@ -510,6 +551,8 @@ public class ServiceTest {
         returnAfter20sNoNew();
         scrollUpReturnNoReread();
         listThenFirstTalk();
+        listReturnNoNew();
+        listReturnOneNew();
         titleAppearsLater();
         scanBeforeOnDoneKeepsQueue();
         longGrowing();

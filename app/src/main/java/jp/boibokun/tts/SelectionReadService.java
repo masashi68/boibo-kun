@@ -1279,6 +1279,10 @@ public class SelectionReadService extends AccessibilityService {
                 // 既読登録も消費しないので、次に開いたトークの過去分は
                 // トーク名検出時の既読登録で読まれない。
                 if (isLineListScreen(kept, screenHeight)) {
+                    // 一覧にいる間はトークを見ていない。連続性判定を
+                    // 切らないと、同じトークへ戻ったとき既読の短文が
+                    // 再送扱いで読み直される。
+                    lastLineScanAtMs = 0;
                     if (periodic) {
                         diagPeriodic(pkg, "LINE一覧画面のため読まない", null);
                     } else {
