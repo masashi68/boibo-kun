@@ -245,6 +245,10 @@ public class Context {
     }
 }
 """,
+"android/os/Build.java": """
+package android.os;
+public class Build { public static class VERSION { public static final int SDK_INT = 35; } }
+""",
 "android/os/Looper.java": """
 package android.os;
 public class Looper { public static Looper getMainLooper() { return new Looper(); } }
@@ -329,17 +333,44 @@ public class AudioTrack {
     public static class Builder {
         public Builder setAudioAttributes(AudioAttributes a) { return this; }
         public Builder setAudioFormat(AudioFormat f) { return this; }
-        public Builder setBufferSizeInBytes(int b) { return this; }
+        int bytes;
+        public Builder setBufferSizeInBytes(int b) { bytes = b; return this; }
         public Builder setTransferMode(int m) { return this; }
-        public AudioTrack build() { return new AudioTrack(); }
+        public AudioTrack build() {
+            AudioTrack t = new AudioTrack();
+            t.capacity = bytes / 2;
+            t.threshold = t.capacity;
+            return t;
+        }
+    }
+    // 実機と同じく、書いた量が開始しきい値（既定はバッファ容量）に
+    // 達するまで再生位置は進まない。
+    public static final int WRITE_NON_BLOCKING = 1;
+    public static volatile boolean thresholdSupported = true;
+    private int capacity, threshold;
+    private long written;
+    private boolean started;
+    public int getBufferSizeInFrames() { return capacity; }
+    public int setStartThresholdInFrames(int n) {
+        if (thresholdSupported) threshold = n;
+        return threshold;
+    }
+    private void wrote(int bytes) {
+        written += bytes / 2;
+        if (written >= threshold) started = true;
     }
     public void play() {}
     public int write(byte[] b, int off, int len) {
         String s = jp.boibokun.tts.VoicevoxEngine.sentenceForPcmLength(len);
         if (s != null) SPOKEN.add(s);
+        wrote(len);
         return len;
     }
-    public int getPlaybackHeadPosition() { return Integer.MAX_VALUE; }
+    public int write(byte[] b, int off, int len, int mode) {
+        wrote(len);
+        return len;
+    }
+    public int getPlaybackHeadPosition() { return started ? (int) written : 0; }
     public void setVolume(float v) {}
     public void pause() {}
     public void flush() {}
@@ -491,6 +522,33 @@ public class PlayerTest {
         check(android.media.AudioTrack.SPOKEN.contains("次の項目の最初の文なのだ。")
                         && android.media.AudioTrack.SPOKEN.contains("次の項目の二文目なのだ。"),
                 "prefetch next spoken in full");
+
+        // v0.6.18: 1秒に満たない短い音声も鳴り、打ち切り（10秒）を待たない
+        VoicevoxEngine.synthSleepMs = 0;
+        for (boolean threshold : new boolean[]{true, false}) {
+            android.media.AudioTrack.thresholdSupported = threshold;
+            CountDownLatch shortDone = new CountDownLatch(1);
+            AtomicReference<Exception> shortErr = new AtomicReference<>();
+            long t0 = System.currentTimeMillis();
+            new TextPlayer(ctx, e -> { shortErr.set(e); shortDone.countDown(); })
+                    .start("はい");
+            check(shortDone.await(15, TimeUnit.SECONDS) && shortErr.get() == null
+                            && System.currentTimeMillis() - t0 < 3000,
+                    "short audio plays without stall (threshold=" + threshold
+                            + "): " + (System.currentTimeMillis() - t0) + "ms");
+        }
+        android.media.AudioTrack.thresholdSupported = true;
+
+        // v0.6.18: 長い文は読点でも分けて、読み始めを早くする
+        check(TextPlayer.playUnits("診断の先頭を見て、短い返事と長めの返事をもらって、画像を送る。")
+                        .equals(java.util.Arrays.asList("診断の先頭を見て、",
+                                "短い返事と長めの返事をもらって、", "画像を送る。")),
+                "units split long sentence at commas");
+        check(TextPlayer.playUnits("はい、それで大丈夫なのだ。").size() == 1,
+                "units keep short sentence");
+        String units = "はい、ええと、これは短い区切りが多い長めの文章なのだ、うん。次の文なのだ。";
+        check(String.join("", TextPlayer.playUnits(units)).equals(units),
+                "units keep full text");
 
         // 先読みした文と違う文を始めたら、先読みは捨てて正しく読む
         VoicevoxEngine.synthSleepMs = 100;

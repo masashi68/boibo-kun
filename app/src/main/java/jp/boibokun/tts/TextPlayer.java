@@ -10,6 +10,7 @@ import android.os.Handler;
 import android.os.Looper;
 import android.util.Log;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -108,7 +109,7 @@ class TextPlayer {
      */
     void prefetch(String text) {
         if (text == null) return;
-        List<String> sentences = BoiboTtsService.splitSentences(text);
+        List<String> sentences = playUnits(text);
         if (sentences.isEmpty()) return;
         String key = voiceKey(sentences.get(0), VoicePrefs.speedPercent(context));
         synchronized (lock) {
@@ -119,6 +120,28 @@ class TextPlayer {
             prefetchSentence = sentences.get(0);
         }
         flushPrefetch();
+    }
+
+    /**
+     * 合成の単位に分ける。文ごとに分けた後、20字を超える文は読点でも
+     * 分ける。長い文を丸ごと合成すると、読み始めまで数秒かかるため。
+     */
+    static List<String> playUnits(String text) {
+        List<String> units = new ArrayList<>();
+        for (String s : BoiboTtsService.splitSentences(text)) {
+            int begin = 0;
+            if (s.length() > 20) {
+                for (int i = 0; i < s.length(); i++) {
+                    if (s.charAt(i) == '、' && i + 1 - begin >= 8
+                            && s.length() - i - 1 >= 5) {
+                        units.add(s.substring(begin, i + 1));
+                        begin = i + 1;
+                    }
+                }
+            }
+            units.add(s.substring(begin));
+        }
+        return units;
     }
 
     private String voiceKey(String sentence, int speechRate) {
@@ -193,7 +216,7 @@ class TextPlayer {
      */
     void start(String text, VoiceCatalog.Entry entry, Listener sessionListener) {
         Listener effective = sessionListener != null ? sessionListener : listener;
-        List<String> sentences = BoiboTtsService.splitSentences(text);
+        List<String> sentences = playUnits(text);
         if (sentences.isEmpty()) {
             effective.onDone(null);
             return;
@@ -288,6 +311,17 @@ class TextPlayer {
                     .setTransferMode(AudioTrack.MODE_STREAM)
                     .build();
             session.track = track;
+            // ストリーム再生は、既定では書いた量がバッファ容量（約1秒）に
+            // 達するまで鳴り始めない。「はい」等の短い音声が鳴らず、最初の
+            // 短い文も次の文を待ってしまうので、0.1秒分で鳴らし始める。
+            if (android.os.Build.VERSION.SDK_INT >= 31) {
+                try {
+                    track.setStartThresholdInFrames(
+                            VoicevoxEngine.SAMPLE_RATE / 10);
+                } catch (Exception e) {
+                    Log.e(TAG, "setStartThresholdInFrames failed", e);
+                }
+            }
             if (session.stopRequested) {
                 // track 生成前に停止要求が来ていた（stop 側は track を
                 // 見られていない）ので、自分で片付けて終わる
@@ -341,16 +375,43 @@ class TextPlayer {
                     offset += written;
                     writtenFrames += written / 2;
                 }
+                if (i + 1 < sentences.size() && sentences.get(i).endsWith("、")) {
+                    // 読点で分けた所に、丸ごと合成したときに近い間を入れる
+                    byte[] pause = new byte[VoicevoxEngine.SAMPLE_RATE * 2
+                            * 15 / Math.max(50, speechRate) / 2 * 2];
+                    int p = 0;
+                    while (p < pause.length && !session.stopRequested) {
+                        int w = track.write(pause, p, pause.length - p);
+                        if (w <= 0) break;
+                        p += w;
+                        writtenFrames += w / 2;
+                    }
+                }
             }
             if (started && !session.stopRequested) {
                 // 書き込んだ音声が鳴り終わるまで待つ（想定時間+10秒で打ち切り、
                 // 再生ヘッドが進まない異常でも張り付かない）
                 long waitDeadline = System.currentTimeMillis()
                         + writtenFrames * 1000L / VoicevoxEngine.SAMPLE_RATE + 10000;
-                while (!session.stopRequested
-                        && track.getPlaybackHeadPosition() < writtenFrames
-                        && System.currentTimeMillis() < waitDeadline) {
-                    Thread.sleep(50);
+                // バッファ容量に満たない音声も必ず鳴るよう、後ろに無音を足して
+                // 容量まで満たす（Android 11以前、途切れた後の再開でも効く）。
+                // 待つのは本文の分だけで、足した無音の終わりは待たない。
+                byte[] tail = new byte[Math.max(0, track.getBufferSizeInFrames()) * 2];
+                int tailOffset = 0;
+                while (!session.stopRequested) {
+                    if (tailOffset < tail.length) {
+                        int w = track.write(tail, tailOffset,
+                                tail.length - tailOffset,
+                                AudioTrack.WRITE_NON_BLOCKING);
+                        if (w > 0) tailOffset += w;
+                    }
+                    if (track.getPlaybackHeadPosition() >= writtenFrames) break;
+                    if (System.currentTimeMillis() >= waitDeadline) {
+                        Log.e(TAG, "playback did not finish in time: frames="
+                                + writtenFrames);
+                        break;
+                    }
+                    Thread.sleep(20);
                 }
             }
         } catch (Exception e) {

@@ -11,11 +11,22 @@ public class AudioTrack {
         public Builder setBufferSizeInBytes(int b){return this;}
         public Builder setTransferMode(int m){return this;}
         public AudioTrack build(){return new AudioTrack();} }
+    private String last;
     public void play() {}
     public int write(byte[] b,int off,int len){
         String s=jp.boibokun.tts.VoicevoxEngine.sentenceForPcmLength(len);
-        if(s!=null) SPOKEN.add(s);
+        if(s!=null) synchronized(SPOKEN){
+            // 1回の再生の中で読点で分けた分は、1つの文としてつなぐ
+            int n=SPOKEN.size();
+            if(last!=null&&last.endsWith("、")&&n>0&&SPOKEN.get(n-1).equals(last)){
+                last+=s; SPOKEN.set(n-1,last);
+            } else { last=s; SPOKEN.add(s); }
+        }
         return len; }
+    public static final int WRITE_NON_BLOCKING=1;
+    public int write(byte[] b,int off,int len,int mode){return len;}
+    public int getBufferSizeInFrames(){return 24000;}
+    public int setStartThresholdInFrames(int n){return n;}
     public int getPlaybackHeadPosition(){return Integer.MAX_VALUE;}
     public void setVolume(float v) {}
     public void pause() {} public void flush() {} public void release() {}
