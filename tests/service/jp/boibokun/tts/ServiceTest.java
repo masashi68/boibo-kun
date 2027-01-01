@@ -185,6 +185,85 @@ public class ServiceTest {
         event(LINE);
     }
 
+
+    /** グループ画面: 各発言に送信者アイコン説明文＋名前表示＋本文。 */
+    static void lineGroupScreen(String title, String[][] msgs) {
+        // msgs: {送信者名, 本文}
+        AccessibilityNodeInfo root = node(LINE, "", 0, 0, 1080, 2400);
+        root.children.add(node(LINE, title, 150, 70, 700, 150));
+        int top = Math.max(320, 1900 - msgs.length * 260);
+        for (String[] m : msgs) {
+            AccessibilityNodeInfo icon = descNode(LINE,
+                    m[0] + "のプロフィール画像", 40, top, 140, top + 100);
+            icon.className = "android.widget.ImageView";
+            root.children.add(icon);
+            root.children.add(node(LINE, m[0], 160, top, 600, top + 60));
+            root.children.add(node(LINE, m[1], 160, top + 70, 820, top + 180));
+            top += 260;
+        }
+        AccessibilityService.root = root;
+        event(LINE);
+    }
+
+    /** 履歴画面: 40件中 from..to（1始まり）を上から並べる。 */
+    static void lineHistoryScreen(int from, int to, boolean withNames) {
+        AccessibilityNodeInfo root = node(LINE, "", 0, 0, 1080, 2400);
+        root.children.add(node(LINE, "ぼよーん", 150, 70, 700, 150));
+        int count = to - from + 1;
+        int step = count <= 4 ? 260 : 170;
+        int top = 320;
+        for (int i = from; i <= to; i++) {
+            String body = "履歴の発言その" + i + "です";
+            if (withNames) {
+                String name = "送信者" + (i % 3 + 1);
+                AccessibilityNodeInfo icon = descNode(LINE,
+                        name + "のプロフィール", 40, top, 120, top + 80);
+                icon.className = "android.widget.ImageView";
+                root.children.add(icon);
+                root.children.add(node(LINE, name, 160, top, 500, top + 50));
+                root.children.add(node(LINE, body, 160, top + 60, 820,
+                        top + step - 40));
+            } else {
+                root.children.add(node(LINE, body, 160, top, 820,
+                        top + step - 40));
+            }
+            top += step;
+        }
+        AccessibilityService.root = root;
+        event(LINE);
+    }
+
+    /** 入力欄＋下部ボタン（クラスは android.view.View）付きトーク画面。 */
+    static void lineKeyboardScreen(boolean keyboardOpen, boolean withNew) {
+        AccessibilityNodeInfo root = node(LINE, "", 0, 0, 1080, 2400);
+        root.children.add(node(LINE, "ぼよーん", 150, 70, 700, 150));
+        int msgTop = keyboardOpen ? 500 : 1500;
+        root.children.add(node(LINE, "過去の発言です", 160, msgTop, 820,
+                msgTop + 110));
+        if (withNew) {
+            root.children.add(node(LINE, "キーボードを閉じた後の新着です",
+                    160, msgTop + 170, 820, msgTop + 280));
+        }
+        int inputTop = keyboardOpen ? 1000 : 2050;
+        AccessibilityNodeInfo input =
+                node(LINE, "メッセージを入力", 200, inputTop, 850,
+                        inputTop + 100);
+        input.editable = true;
+        root.children.add(input);
+        String[] buttons = {"添付メニュー", "カメラを起動", "添付写真",
+                "音声メッセージを録音", "送信"};
+        int left = 30;
+        for (String label : buttons) {
+            AccessibilityNodeInfo b = descNode(LINE, label, left,
+                    inputTop + 120, left + 180, inputTop + 220);
+            b.className = "android.view.View";
+            root.children.add(b);
+            left += 200;
+        }
+        AccessibilityService.root = root;
+        event(LINE);
+    }
+
     static void museScreen(String... msgs) {
         AccessibilityNodeInfo root = node(MUSE, "", 0, 0, 1080, 2400);
         int top = 300;
@@ -1073,6 +1152,123 @@ public class ServiceTest {
                 "muse-stream sentences only, in order, no dup: " + spoken());
     }
 
+
+    // グループ送信者名は読まず、新着の本文だけ読む
+    static void groupSenderNameNotRead() throws Exception {
+        freshService();
+        lineGroupScreen("ぼよーん", new String[][]{
+                {"佐藤花子", "グループの過去の発言です"},
+                {"鈴木次郎", "もう一つの過去の発言です"}});
+        settle(3000);
+        check(spoken().isEmpty(), "group-sender baseline: " + spoken());
+        lineGroupScreen("ぼよーん", new String[][]{
+                {"佐藤花子", "グループの過去の発言です"},
+                {"鈴木次郎", "もう一つの過去の発言です"},
+                {"佐藤花子", "グループの新しい発言です"}});
+        settle(3000);
+        check(spoken().equals(Arrays.asList("グループの新しい発言です")),
+                "group-sender only body read: " + spoken());
+        String diag = diagLog();
+        // 送信者2人分、各名前につき1回だけ（再スキャンで増えない）
+        check(countOccurrences(diag, "送信者名として除外（4字）") == 2,
+                "group-sender diag once per name, char count only: " + diag);
+        check(!diag.contains("佐藤花子") && !diag.contains("鈴木次郎"),
+                "group-sender diag has no sender name itself");
+    }
+
+    // 40件履歴を上へスクロールして下へ戻っても何も読まない
+    static void historyScrollUpDown(int window, boolean withNames)
+            throws Exception {
+        freshService();
+        int bottomFrom = 40 - window + 1;
+        lineHistoryScreen(bottomFrom, 40, withNames);
+        settle(3000);
+        String tag = "history-" + window + (withNames ? "-names" : "");
+        check(spoken().isEmpty(), tag + " baseline: " + spoken());
+        int scrollY = 2000;
+        scrollEvent(scrollY);
+        // 上へ: ウィンドウを window 件ずつずらして最上部まで
+        for (int from = bottomFrom - window; ; from -= window) {
+            int f = Math.max(1, from);
+            scrollY -= 200;
+            scrollEvent(scrollY);
+            lineHistoryScreen(f, f + window - 1, withNames);
+            settle(600);
+            check(spoken().isEmpty(),
+                    tag + " nothing while scrolling up from=" + f
+                            + ": " + spoken());
+            if (f == 1) break;
+        }
+        settle(3000); // 上でしばらく読む
+        check(spoken().isEmpty(), tag + " nothing while viewing past");
+        // 下へ戻る
+        for (int from = 1 + window; ; from += window) {
+            int f = Math.min(bottomFrom, from);
+            scrollY += 200;
+            scrollEvent(scrollY);
+            lineHistoryScreen(f, f + window - 1, withNames);
+            settle(600);
+            check(spoken().isEmpty(),
+                    tag + " nothing while scrolling down from=" + f
+                            + ": " + spoken());
+            if (f == bottomFrom) break;
+        }
+        settle(3000);
+        check(spoken().isEmpty(), tag + " nothing after return to bottom");
+    }
+
+    // 上を見ている間に新着2件、戻ったら2件だけ順番どおり読む
+    static void newWhileBrowsingPast() throws Exception {
+        freshService();
+        lineScreenFixed("ぼよーん", new String[][]{
+                {"過去の発言その一です", "1500", "0"},
+                {"過去の発言その二です", "1670", "0"}});
+        settle(3000);
+        check(spoken().isEmpty(), "browsing-new baseline");
+        scrollEvent(1000);
+        scrollEvent(500); // 上方向
+        lineScreenFixed("ぼよーん", new String[][]{
+                {"ずっと前の発言その一です", "320", "0"},
+                {"ずっと前の発言その二です", "490", "0"},
+                {"ずっと前の発言その三です", "660", "0"}});
+        settle(3000);
+        check(spoken().isEmpty(),
+                "browsing-new past not read: " + spoken());
+        // 下へ戻る。末尾（過去その二）が見え、その下に新着2件。
+        scrollEvent(1000);
+        lineScreenFixed("ぼよーん", new String[][]{
+                {"過去の発言その一です", "1170", "0"},
+                {"過去の発言その二です", "1340", "0"},
+                {"上を見ている間の新着その一です", "1510", "0"},
+                {"上を見ている間の新着その二です", "1680", "0"}});
+        settle(4000);
+        check(spoken().equals(Arrays.asList(
+                        "上を見ている間の新着その一です",
+                        "上を見ている間の新着その二です")),
+                "browsing-new only two new in order: " + spoken());
+    }
+
+    // ボタンクラスが View でもキーボード開閉でボタン名を読まない
+    static void keyboardOpenCloseButtons() throws Exception {
+        freshService();
+        lineKeyboardScreen(false, false);
+        settle(3000);
+        check(spoken().isEmpty(), "keyboard baseline: " + spoken());
+        lineKeyboardScreen(true, false);
+        settle(3000);
+        check(spoken().isEmpty(),
+                "keyboard open buttons not read: " + spoken());
+        lineKeyboardScreen(false, false);
+        settle(3000);
+        check(spoken().isEmpty(),
+                "keyboard close buttons not read: " + spoken());
+        lineKeyboardScreen(false, true);
+        settle(3000);
+        check(spoken().equals(
+                        Arrays.asList("キーボードを閉じた後の新着です")),
+                "keyboard later new read: " + spoken());
+    }
+
     public static void main(String[] args) throws Exception {
         callTest(15000);
         callTest(40000);
@@ -1109,6 +1305,13 @@ public class ServiceTest {
         repeatWhileAway(false);
         unreadDividerWithButtons();
         museStreamingSentenceBoundary();
+        groupSenderNameNotRead();
+        historyScrollUpDown(4, false);
+        historyScrollUpDown(4, true);
+        historyScrollUpDown(9, false);
+        historyScrollUpDown(9, true);
+        newWhileBrowsingPast();
+        keyboardOpenCloseButtons();
         longGrowing();
         System.out.println("ALL PASS (service)");
     }

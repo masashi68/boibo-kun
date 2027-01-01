@@ -592,6 +592,27 @@ public class SelectionReadService extends AccessibilityService {
     // 同じラベル＋クラスは診断に1回だけ残す。
     private final LinkedHashSet<String> lineButtonDiagSeen = new LinkedHashSet<>();
     private final ArrayList<String> lineButtonExcludedThisScan = new ArrayList<>();
+    // グループ送信者名。送信者アイコンの説明文「○○のプロフィール」
+    // 「○○のプロフィール画像」「○○のプロフィール写真」から○○を
+    // 覚え、本文が名前と完全一致するブロック（名前表示）を発言候補
+    // から外す。説明文の形は想定で実機未確認のため、外したときは
+    // 名前自体を残さず文字数だけ診断に1回残す。上限500件・古い順削除。
+    private final LinkedHashSet<String> lineSenderNames = new LinkedHashSet<>();
+    private final LinkedHashSet<String> lineSenderNameDiagSeen =
+            new LinkedHashSet<>();
+    // LINE入力欄（isEditable）の上端Y。毎スキャン -1 に初期化し、
+    // collectBlocks で見えている入力欄の上端を覚える。入力欄より下
+    // （縦中心が入力欄上端以上）のブロックは下部ボタン名等として
+    // 発言候補から外す（キーボード開閉でボタン名を読む対策。
+    // 文言一覧では除外しない）。
+    private int lineInputTop = -1;
+    // LINE過去閲覧中: 上方向スクロールで過去を見ている間は、見えた
+    // 発言を読まず既読登録だけする。通常時に画面一番下の発言ハッシュ
+    // （末尾）を毎スキャン覚え、末尾が再び見える／最下部になったら
+    // 閲覧中を解除してその回から通常判定に戻す（末尾より下の未読は
+    // 新着として読む）。閲覧中は末尾を更新しない。
+    private String lineTailHash;
+    private boolean lineBrowsingPast = false;
     // トーク表示直後の既読登録（表示が落ち着くまで続ける）。
     private boolean lineBaselineSettling = false;
     private long lineBaselineStartedAtMs = 0;
@@ -909,7 +930,15 @@ public class SelectionReadService extends AccessibilityService {
                 }
                 if (direction != 0) {
                     lastScrollDirection = direction;
-                    if (direction < 0) lastUpScrollAtMs = nowMs;
+                    if (direction < 0) {
+                        lastUpScrollAtMs = nowMs;
+                        // LINEで上方向（過去へ）スクロールしたら
+                        // 「過去を閲覧中」にする。閲覧中に見えた発言は
+                        // 読まず既読登録だけし、末尾は更新しない。
+                        if (LINE_PACKAGE.equalsIgnoreCase(pkg)) {
+                            lineBrowsingPast = true;
+                        }
+                    }
                 } else if (nowMs - lastScrollAtMs > 500) {
                     // 方向が取れないスクロールが単発で来たら、古い方向を
                     // 引き継がない（過去の上スクロールが新着到着時の
@@ -926,6 +955,13 @@ public class SelectionReadService extends AccessibilityService {
                 if (toIndex >= 0) lastScrollToIndex = toIndex;
                 if (maxScrollY > 0 && scrollY >= 0) {
                     lastScrollAtBottom = scrollY >= maxScrollY - 2;
+                }
+                // スクロール位置が最下部になったら過去閲覧中を解除する
+                // （次のスキャンから通常判定。末尾より下の未読は読む）。
+                // 上方向スクロール直後でまだ最下部付近の場合は解除しない。
+                if (LINE_PACKAGE.equalsIgnoreCase(pkg)
+                        && lastScrollAtBottom && direction >= 0) {
+                    lineBrowsingPast = false;
                 }
             }
         } else if (type == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED) {
@@ -1410,7 +1446,14 @@ public class SelectionReadService extends AccessibilityService {
                     : getResources().getDisplayMetrics().heightPixels;
             LinkedHashMap<String, BlockInfo> blocks = new LinkedHashMap<>();
             lineButtonExcludedThisScan.clear();
+            lineInputTop = -1;
             collectBlocks(root, 0, blocks, new int[]{0}, "", isLine ? 2 : AUTO_MIN_CHARS, isLine);
+            if (isLine) {
+                // 送信者名表示と入力欄より下のボタン名等は、包含除去や
+                // 既読判定より前の段階で発言候補から外す。名前を文脈
+                // （直上の発言）や既出記録に入れないためでもある。
+                filterLineSenderNamesAndInputArea(blocks, pkg, periodic);
+            }
             for (String label : lineButtonExcludedThisScan) {
                 if (lineButtonDiagSeen.add(label)) {
                     diag(pkg, periodic ? "periodic" : "scan",
@@ -1614,6 +1657,8 @@ public class SelectionReadService extends AccessibilityService {
                     return;
                 }
                 if (lineBaselineWanted) {
+                    // トークを開き直したら過去閲覧中を解除する。
+                    lineBrowsingPast = false;
                     // 段階表示に備え、既読登録は表示が落ち着くまで
                     // 続ける（未知ブロックが出なくなって2秒、最長6秒）。
                     startLineBaselineSettling(now);
@@ -1628,6 +1673,14 @@ public class SelectionReadService extends AccessibilityService {
                     emitPendingTalkTitleDiag(pkg, 0, lineDividerBottom >= 0);
                 }
                 if (lineBaselineSettling) {
+                    // 表示落ち着き中も通常時の末尾（画面一番下の発言）を
+                    // 覚えておく。開いてすぐ上へスクロールした場合に、
+                    // 戻ったときの閲覧中解除判定に使うため。閲覧中は
+                    // 末尾を更新しない。
+                    if (!lineBrowsingPast) {
+                        String tail = bottomLineTailHash(kept);
+                        if (tail != null) lineTailHash = tail;
+                    }
                     if (lineDividerBottom >= 0) {
                         lineBaselineDividerSeen = true;
                     }
@@ -1673,6 +1726,48 @@ public class SelectionReadService extends AccessibilityService {
                         kept = belowDivider;
                     }
                 }
+            }
+
+            if (isLine && !lineBaselineSettling) {
+                // LINE過去閲覧中（上スクロールで過去を見ている間）の処理。
+                // 覚えた末尾が再び見える／スクロール位置が最下部なら
+                // 閲覧中を解除し、その回から通常判定に戻す。解除できない
+                // 間は、見えた発言を読まず既読登録だけし、pendingBlocks
+                // からも外し、末尾は更新しない。
+                if (lineBrowsingPast
+                        && (lastScrollAtBottom
+                                || lineTailVisible(kept))) {
+                    lineBrowsingPast = false;
+                }
+                if (lineBrowsingPast) {
+                    int marked = 0;
+                    for (BlockInfo block : kept) {
+                        if (!isGenuineLineMessage(block)) continue;
+                        if (markLineBaselineBlock(block, lineContext, now)) {
+                            marked++;
+                        }
+                        pendingBlocks.remove(
+                                hashFor(kind, hashTextOf(block)));
+                        if (block.mediaLabel == null) {
+                            pendingBlocks.remove(hashFor(kind, lineSeenKey(
+                                    cleanLineForReading(block.text),
+                                    lineContext.get(block))));
+                        }
+                    }
+                    trimSeen();
+                    if (marked > 0) {
+                        diag(pkg, periodic ? "periodic" : "scan",
+                                "過去閲覧中のため既読登録のみ " + marked + "件",
+                                null);
+                    } else if (periodic) {
+                        diagPeriodic(pkg, "過去閲覧中", null);
+                    }
+                    return;
+                }
+                // 通常時は画面で一番下にある発言のハッシュを末尾として
+                // 毎スキャン覚える（UI文言は末尾にしない）。
+                String tail = bottomLineTailHash(kept);
+                if (tail != null) lineTailHash = tail;
             }
 
             if (baselinePendingKinds.contains(kind)) {
@@ -2984,11 +3079,20 @@ public class SelectionReadService extends AccessibilityService {
         String childViewIds = viewId.isEmpty() ? ancestorViewIds
                 : ancestorViewIds.isEmpty() ? viewId
                 : ancestorViewIds + " " + viewId;
+        if (isLine && node.isVisibleToUser() && node.isEditable()
+                && nodeBounds.width() > 0 && nodeBounds.height() > 0) {
+            // 入力欄の上端を覚える（複数あれば最も上のもの）。
+            // 入力欄より下のブロックは下部ボタン名等として後で外す。
+            if (lineInputTop < 0 || nodeBounds.top < lineInputTop) {
+                lineInputTop = nodeBounds.top;
+            }
+        }
         if (node.isVisibleToUser() && !node.isEditable() && !node.isPassword()) {
             // WebView/Compose系は text が空で contentDescription に本文がある
             // 場合があるため、長い方を採用する
             String text = flatten(node.getText());
             String desc = flatten(node.getContentDescription());
+            if (isLine) learnLineSenderName(desc);
             String best = desc.length() > text.length() ? desc : text;
             // LINEの画面下部ボタン（「カメラ」「音声メッセージ」等）は
             // 説明文だけのボタンで、未読区切りより下にあると発言として
@@ -3089,6 +3193,110 @@ public class SelectionReadService extends AccessibilityService {
                 child.recycle();
             }
         }
+    }
+
+    /**
+     * 送信者アイコンの説明文から送信者名を覚える。
+     * 「○○のプロフィール」「○○のプロフィール画像」
+     * 「○○のプロフィール写真」の○○部分を名前集合に入れる
+     * （上限500件、古い順に削除。再び見えた名前は新しい側へ移す）。
+     * 説明文がこの形なのは想定で、実機では未確認。
+     */
+    private void learnLineSenderName(String desc) {
+        if (desc == null || desc.isEmpty()) return;
+        java.util.regex.Matcher m = java.util.regex.Pattern
+                .compile("^(.{1,40}?)のプロフィール(画像|写真)?$")
+                .matcher(desc.trim());
+        if (!m.matches()) return;
+        String name = m.group(1).trim();
+        if (name.isEmpty()) return;
+        lineSenderNames.remove(name);
+        lineSenderNames.add(name);
+        while (lineSenderNames.size() > 500) {
+            Iterator<String> it = lineSenderNames.iterator();
+            it.next();
+            it.remove();
+        }
+    }
+
+    /**
+     * 送信者名表示と入力欄より下のブロックを発言候補から外す。
+     * - 本文が覚えた送信者名と完全一致するブロックは、メディア以外
+     *   なら外す。診断には名前自体を残さず「送信者名として除外
+     *   （N字）」を同じ名前につき1回だけ残す。
+     * - 入力欄（lineInputTop）が見えているとき、縦中心が入力欄上端
+     *   以上のブロックは下部ボタン名等として外す（文言一覧では
+     *   除外しない。Buttonクラス除外は従来どおり併用）。
+     */
+    private void filterLineSenderNamesAndInputArea(
+            LinkedHashMap<String, BlockInfo> blocks,
+            String pkg, boolean periodic) {
+        Iterator<Map.Entry<String, BlockInfo>> it =
+                blocks.entrySet().iterator();
+        while (it.hasNext()) {
+            BlockInfo b = it.next().getValue();
+            if (b.mediaLabel == null
+                    && lineSenderNames.contains(b.text.trim())) {
+                it.remove();
+                String diagKey = hashOf(b.text.trim());
+                if (lineSenderNameDiagSeen.add(diagKey)) {
+                    while (lineSenderNameDiagSeen.size() > 500) {
+                        Iterator<String> dit =
+                                lineSenderNameDiagSeen.iterator();
+                        dit.next();
+                        dit.remove();
+                    }
+                    diag(pkg, periodic ? "periodic" : "scan",
+                            "送信者名として除外（" + b.text.trim().length()
+                                    + "字）", null);
+                }
+                continue;
+            }
+            if (lineInputTop > 0 && b.bounds != null
+                    && (b.bounds.top + b.bounds.bottom) / 2 >= lineInputTop) {
+                it.remove();
+            }
+        }
+    }
+
+    /** LINEの発言らしいブロックか（末尾・過去閲覧の判定用。UI文言除く）。 */
+    private boolean isGenuineLineMessage(BlockInfo b) {
+        if (b == null || b.bounds == null || b.quotePreview
+                || b.combinedParent) {
+            return false;
+        }
+        if (b.mediaLabel != null) return true;
+        String clean = cleanLineForReading(b.text);
+        return clean.length() >= 2 && lineUiReason(clean) == null;
+    }
+
+    /** 画面で一番下にある発言のハッシュ（無ければ null）。 */
+    private String bottomLineTailHash(List<BlockInfo> kept) {
+        BlockInfo bottom = null;
+        for (BlockInfo b : kept) {
+            if (!isGenuineLineMessage(b)) continue;
+            if (bottom == null
+                    || b.bounds.bottom > bottom.bounds.bottom
+                    || (b.bounds.bottom == bottom.bounds.bottom
+                            && b.bounds.top > bottom.bounds.top)) {
+                bottom = b;
+            }
+        }
+        return bottom == null ? null
+                : hashFor(KIND_LINE, hashTextOf(bottom));
+    }
+
+    /** 覚えた末尾の発言が今の画面に見えているか。 */
+    private boolean lineTailVisible(List<BlockInfo> kept) {
+        if (lineTailHash == null) return false;
+        for (BlockInfo b : kept) {
+            if (isGenuineLineMessage(b)
+                    && lineTailHash.equals(
+                            hashFor(KIND_LINE, hashTextOf(b)))) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**
