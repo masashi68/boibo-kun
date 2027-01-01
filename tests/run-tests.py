@@ -3,7 +3,10 @@
 
 SelectionReadService の純粋関数を実コードから抽出して JVM で実行し、
 TextPlayer は Android スタブと一緒に実コードをコンパイルして
-試聴切り替え・フォーカス失敗を実際に動かす。
+試聴切り替え・フォーカス失敗を実際に動かす。さらに
+SelectionReadService 本体を Android スタブ＋仮想時計
+（tests/service/）で動かし、キュー・ウォッチドッグ・LINE判定の
+実経路を通すシナリオテストを実行する。
 使い方: python3 tests/run-tests.py
 """
 import re, subprocess, sys, tempfile, os, shutil, glob
@@ -121,21 +124,13 @@ public class T {
               "C repeat at bottom after absence");
         check(!isLineRepeatOccurrence(true, false, 60000, 0.8f, -1),
               "C upward scroll is not repeat");
-        check(!isLineRepeatOccurrence(true, true, 60000, 0.8f, 0),
-              "C context-seen is not repeat");
+        check(isLineRepeatOccurrence(true, true, 60000, 0.8f, 0),
+              "C context-seen repeat after absence");
         check(!isLineRepeatOccurrence(true, false, 1000, 0.8f, 0),
               "C still-visible is not repeat");
 
-        // E: フォーカス失敗では項目を先頭へ戻し、順番を保って再試行する
-        List<String> queue = new ArrayList<>(
-                Arrays.asList("返信1", "返信2", "返信3", "返信4", "返信5"));
-        for (int attempt = 1; attempt <= 5; attempt++) {
-            String head = queue.remove(0);
-            check(shouldRequeueFocus(true, head != null), "E requeue decision");
-            queue.add(0, head); // 失敗した項目を戻す
-            check(queue.size() == 5 && queue.get(0).equals("返信1"),
-                  "E queue preserved on focus failure " + attempt);
-        }
+        // E: フォーカス失敗の再キュー判定（実経路はサービス実動テスト）
+        check(shouldRequeueFocus(true, true), "E requeue decision");
         check(focusRetryDelayMs(1) == 5000 && focusRetryDelayMs(2) == 10000
                 && focusRetryDelayMs(10) == 30000, "E retry backoff capped");
         check(!shouldRequeueFocus(false, true), "E non-focus error not requeued");
@@ -354,4 +349,19 @@ with tempfile.TemporaryDirectory() as d:
                 sources.append(os.path.relpath(os.path.join(root, f), pd))
     subprocess.run([JAVAC, "-encoding", "UTF-8"] + sources, cwd=pd, check=True)
     subprocess.run([JAVA, "jp.boibokun.tts.PlayerTest"], cwd=pd, check=True)
+
+    # ---- SelectionReadService 本体の実動テスト（スタブ＋仮想時計） ----
+    sd = os.path.join(d, "service")
+    shutil.copytree(os.path.join(ROOT, "tests", "service"), sd)
+    for name in ["SelectionReadService.java", "TextPlayer.java"]:
+        shutil.copy(os.path.join(
+            ROOT, "app/src/main/java/jp/boibokun/tts", name),
+            os.path.join(sd, "jp/boibokun/tts", name))
+    sources = []
+    for root, _, files in os.walk(sd):
+        for f in files:
+            if f.endswith(".java"):
+                sources.append(os.path.relpath(os.path.join(root, f), sd))
+    subprocess.run([JAVAC, "-encoding", "UTF-8"] + sources, cwd=sd, check=True)
+    subprocess.run([JAVA, "jp.boibokun.tts.ServiceTest"], cwd=sd, check=True)
 print("ALL TESTS PASS")

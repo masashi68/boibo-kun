@@ -1,86 +1,104 @@
-# 読み上げボイボ君
+# 読み上げボイボ君 (boibo-kun)
 
-AndroidのシステムTTSエンジンとして登録できる、非公式の個人開発アプリ（MITライセンス）。
-読書アプリから呼ばれて、ずんだもん（ノーマル）の声で日本語小説を読み上げる。
+AndroidのシステムTTSエンジンとして登録できる、VOICEVOX音声の読み上げアプリ。
+読書アプリなどから呼ばれて、ずんだもん等の声で日本語テキストを読み上げる。
+合成はすべて端末内（VOICEVOX CORE）で完結し、ネットワークは声モデルのダウンロード時のみ使う。
 
 **クレジット: VOICEVOX:ずんだもん**
+
+> 本アプリは非公式アプリであり、VOICEVOX公式・各キャラクター権利者とは関係ありません。
 
 導入・設定の手順は [INSTALL_FOR_MUSE.md](INSTALL_FOR_MUSE.md) を参照
 （他のユーザーのMuseが導入を手伝う場合の手順書。人間が読んでもよい）。
 
-## ライセンスと利用について
+## 機能
 
-- 本アプリはMITライセンスで公開している。VOICEVOX公式とは無関係。
-- 音声モデル（.vvm）には利用規約がある。生成音声の利用時は「VOICEVOX:ずんだもん」のクレジット表記が必要。
-  - ずんだもん音声ライブラリ利用規約: https://zunko.jp/con_ongen_kiyaku.html
-  - VOICEVOX音声モデル規約: https://github.com/VOICEVOX/voicevox_vvm （TERMS.txt）
+- **TTSエンジン**: Androidの `TextToSpeechService` として登録。読書アプリ等から速度・ピッチ指定で呼び出せる。文分割＋次文の先読み合成で途切れを抑える。
+- **声の選択**: VOICEVOXの読み上げ声 137スタイルから選択可能。ずんだもん等を含む `0.vvm` は同梱、その他の声はアプリ内から公式配布元よりダウンロード。試聴ボタン付き。
+- **選択読み上げ**: 他アプリで選択したテキストを共有メニュー／テキスト選択メニューから読み上げ。常駐モード（ユーザー補助サービス）では選択時にフローティング「読む」ボタンを表示。
+- **自動読み上げ（実験）**: Muse／LINEに新しく表示された文章を自動で読み上げる（個別スイッチ、両方同時可）。LINEは画像・スタンプをラベルで読み、リプライ引用は除く。自分の発言・過去ログ・ダウンロードカード等の除外、既読履歴の永続化、診断ログ付き。
+- **速度設定**: 50〜300%（初期値100%）。自動読み上げ・選択読み上げ・試聴に適用。TTSエンジン経由は呼び出し側の指定を優先。
+- **状態表示**: ホーム画面ウィジェットと画面端インジケータ（待機=緑／再生中=オレンジ）で常駐読み上げのオン/オフが分かる。アプリ更新でユーザー補助がオフになったら通知で知らせる。
+- **アイコン**: ずんだもん（ヘッドホン＋本）。原画は `icon/boibo-kun-icon.png`。
+
+## 動作環境
+
+- Android 8.0 (API 26) 以上、arm64-v8a 端末
+- 初回起動時に辞書（約103MB）と音声モデル（約57MB）を内部ストレージへ展開する
+
+## ビルド
+
+大容量の依存バイナリ（VOICEVOX CORE AAR、ONNX Runtime、OpenJTalk辞書、音声モデル）は
+リポジトリに含めていない。まず公式配布元から取得する:
+
+```sh
+./setup-deps.sh
+```
+
+前提: JDK 17、Android SDK Platform 35 / Build-Tools 35.0.0。
+
+Gradleでビルドする場合:
+
+```sh
+gradle assembleDebug   # 生成物: app/build/outputs/apk/debug/app-debug.apk
+```
+
+Gradleを使わず公式ツール（aapt2 / javac / d8 / zipalign / apksigner）を直接使う場合:
+
+```sh
+./build-manual.sh      # 生成物: app/build/manual/app-debug.apk
+```
+
+`build-manual.sh` は `JAVA_HOME`（既定 `~/tools/jdk-17.0.21.1+2`）と
+`~/Android/Sdk` を参照する。環境に合わせて読み替えること。
+署名はデバッグ鍵（無ければ自動生成）を使う。
+
+## 使い方
+
+1. APKをインストールする（提供元不明アプリの許可が必要な場合あり）。
+2. アプリ「読み上げボイボ君」を開き、「エンジンを初期化する」を押して完了を待つ。
+3. 「声を選ぶ」から好みの声を選択・試聴する。未ダウンロードの声はその場で取得できる。
+4. TTSエンジンとして使う場合は、設定 > ユーザー補助 > テキスト読み上げ で
+   優先するエンジンに「読み上げボイボ君」を選ぶ。
+5. 常駐選択読み上げ・自動読み上げを使う場合は、アプリ内の案内に従って
+   ユーザー補助サービスを有効化する（サイドロードのため「制限付き設定を許可」が必要な場合あり）。
 
 ## 使っているもの（出典とバージョン）
 
 | 部品 | バージョン | 出典 |
 |---|---|---|
-| VOICEVOX CORE（Android Java API AAR） | 0.17.3 | https://github.com/VOICEVOX/voicevox_core/releases/tag/0.17.3 （java_packages.zip 内 voicevoxcore-android-0.17.3.aar、MIT） |
+| VOICEVOX CORE（Android Java API AAR） | 0.17.3 | https://github.com/VOICEVOX/voicevox_core/releases/tag/0.17.3 |
 | VOICEVOX ONNX Runtime（Android arm64） | 1.23.2 | https://github.com/VOICEVOX/onnxruntime-builder/releases/tag/voicevox_onnxruntime-1.23.2 |
-| 音声モデル 0.vvm（ずんだもん ノーマル style 3 を含む） | voicevox_vvm 0.18.0 | https://github.com/VOICEVOX/voicevox_vvm/releases/tag/0.18.0 |
+| 音声モデル 0.vvm | voicevox_vvm 0.18.0 | https://github.com/VOICEVOX/voicevox_vvm/releases/tag/0.18.0 |
 | OpenJTalk 辞書 open_jtalk_dic_utf_8 | 1.11 | https://sourceforge.net/projects/open-jtalk/files/Dictionary/open_jtalk_dic-1.11/ |
 | Android Gradle Plugin | 8.7.3 | Google Maven |
-| Gradle | 8.9 | https://services.gradle.org/distributions/ |
-| JDK | Temurin 17.0.21.1+2 | Adoptium |
-| Android SDK Platform / Build-Tools | 35 / 35.0.0 | dl.google.com |
-| Android CLI | 1.1.17205650 | https://dl.google.com/android/cli/latest/linux_x86_64/android |
+| JDK | 17 | Adoptium 等 |
 
-SHA256（取得時）:
-- java_packages.zip: a7f21bf8bb0e2ff5b81fa6c6c4130a999512edb44a07cd566263bd893707d12e
-- voicevox_core-android-arm64-0.17.3.zip: b9c303bbe0c7882aacc3de1d7c4825225b3702206e8c468a886f7b53825842c0
-- voicevox_onnxruntime-android-arm64-1.23.2.tgz: 43e6fc2a89ea6412d4cc20215042a3b34da22fdf05c1bb76256a686f82378d46
+## ライセンス・利用規約
 
-## 仕組み
-
-- `BoiboTtsService` が `TextToSpeechService` として登録される（`android.intent.action.TTS_SERVICE` + `@xml/tts_engine`）。
-- `onSynthesizeText` で受けたテキストを句読点・改行で文分割し、送出中に次文を別スレッドで先読み合成する。
-- 速度は `SynthesisRequest.getSpeechRate()`（166 = 1.66倍）を AudioQuery の `speedScale` に反映。ピッチは `pitchScale` に控えめに反映。
-- 合成は端末内 VOICEVOX CORE（arm64）。初回起動時に辞書（約103MB）とモデル（約57MB）を内部ストレージへ展開する。
-- `onStop` で送出を止める（合成中の1文は完了まで待つ場合がある）。
-
-## ビルド
-
-このVMではJavaプロセスの外部TCP接続が塞がれているため、AGP等の依存は
-`local-maven/` に事前取得し、Gradleはオフラインで実行する。
-
-```sh
-export JAVA_HOME=~/tools/jdk-17.0.21.1+2
-export TMPDIR=~/tmp-boibo
-export GRADLE_OPTS="-Xmx512m -Dfile.encoding=UTF-8"
-~/tools/gradle-8.9/bin/gradle --offline --no-daemon -Dorg.gradle.workers.max=1 assembleDebug
-```
-
-生成物: `app/build/outputs/apk/debug/app-debug.apk`
-
-ただしこのVMではJavaプロセス間のTCP接続が塞がれており、Gradle Worker Daemon
-（javac/dex用）が起動できない（`Never received a connection from Gradle Worker Daemon`）。
-そのため実際のAPKは、同じ公式ツール（aapt2 / javac / d8 / zipalign / apksigner）を
-直接使う `build-manual.sh` でビルドした。Gradle側は依存解決とリソース処理までは通っている。
-
-```sh
-./build-manual.sh   # 生成物: app/build/manual/app-debug.apk
-```
-
-## 実機確認手順（Xiaomi 17T Pro）
-
-1. APKをインストールする（提供元不明アプリの許可が必要な場合あり）。
-2. アプリ「読み上げボイボ君」を開き、「エンジンを初期化する」を押して「初期化完了」を待つ（初回のみ展開で時間がかかる）。
-3. 「テスト読み上げ（166%）」で声が出るか確認する。
-   - ※この時点ではまだ既定エンジンではないため、テストは本アプリのエンジンを直接指定して鳴らす。
-4. 「TTS設定を開く」→ 優先するエンジンで「読み上げボイボ君」を選ぶ
-   （設定 > ユーザー補助 > テキスト読み上げ でも可）。
-5. 読書アプリで読み上げ速度166%のまま再生し、途切れ・速度・停止の効きを確認する。
-
-## 未検証点
-
-- 実機での動作（エンジン登録、合成速度、166%での途切れ）は未検証。APKのビルドと宣言確認までが検証範囲。
-- WaveletレガシーモードのEQは全体音声に効く前提で、本アプリ側にEQはない。
+- 本リポジトリの自作コード: MIT License（[LICENSE](LICENSE)）
+- VOICEVOX CORE: MIT License（https://github.com/VOICEVOX/voicevox_core ）
+- VOICEVOX音声モデル（.vvm）: アプリへの組み込み・再配布が認められているが、利用規約に従うこと
+  - https://github.com/VOICEVOX/voicevox_vvm （TERMS.txt）
+- 生成音声の利用時は各キャラクターのクレジット表記が必要。例: **VOICEVOX:ずんだもん**
+  - ずんだもん音声ライブラリ利用規約: https://zunko.jp/con_ongen_kiyaku.html
+  - その他のキャラクターもそれぞれの利用規約を確認すること
+- ONNX Runtime: MIT License（配布物内の third-party-notices を参照）
+- OpenJTalk辞書: 辞書同梱の COPYING を参照
 
 ## 変更履歴
+
+### 0.6.7 (versionCode 31) — 2027-01-02
+- 再々レビュー対応1〜8。通話が約10秒を超えると待機中の返信が
+  ウォッチドッグの強制開始で消える問題、LINEで同じ短文が2回目から
+  読まれない問題（画面外・直前発言まで同じ・画面内に残っている場合）、
+  LINEの短い返事が別発言に含まれると読まれない問題（包含除去を
+  枠の重なる場合だけに）、LINEの過去分既読登録が新着を消す／過去分を
+  読む問題（トーク名で識別し、同じトークでは既読登録しない。発言が
+  出るまで既読登録を待つ）、READMEを公開版へ復旧、setup-deps.sh /
+  build-manual.sh の実行権限復旧、約8,000字超の返信が伸びたときの
+  順番崩れ（分割数だけチェーン番号を進める）、サービス本体を
+  Androidスタブ＋仮想時計で動かすテスト追加（tests/run-tests.py）。
 
 ### 0.6.6 (versionCode 30) — 2027-01-02
 - 再レビュー対応A〜I。長い返信の続きが自動スクロールで順番入れ替わり
