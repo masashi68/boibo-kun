@@ -2,4 +2,5 @@
 <resources>
     <string name="app_name">読み上げボイボ君</string>
     <string name="accessibility_description">他のアプリでテキストを選択したときに「読む」ボタンを表示し、タップで選択した文を読み上げボイボ君の声で読み上げます。任意でオンにできる実験機能「Muse自動読み上げ」では、Museアプリの画面に新しく表示された返信テキストを読み上げます。画面内容を記録・送信することはありません。</string>
+    <string name="widget_description">常駐読み上げ（ユーザー補助）のオン/オフを表示します。タップで設定またはメイン画面を開きます。</string>
 </resources>

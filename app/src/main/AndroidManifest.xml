@@ -2,9 +2,13 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="jp.boibokun.tts">
 
     <uses-permission android:name="android.permission.INTERNET" />
+    <!-- 更新で常駐読み上げ（ユーザー補助）がオフになったときの通知用 -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 
     <application
         android:label="読み上げボイボ君"
+        android:icon="@mipmap/ic_launcher"
+        android:roundIcon="@mipmap/ic_launcher_round"
         android:extractNativeLibs="true"
         android:allowBackup="false"
         android:supportsRtl="true">
@@ -70,6 +74,28 @@
                 android:name="android.speech.tts"
                 android:resource="@xml/tts_engine" />
         </service>
+
+        <!-- アプリ更新直後にユーザー補助がオフにされていないか検知する -->
+        <receiver
+            android:name=".PackageReplacedReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+            </intent-filter>
+        </receiver>
+
+        <!-- ホーム画面ウィジェット: 常駐読み上げのオン/オフ表示 -->
+        <receiver
+            android:name=".StatusWidgetProvider"
+            android:exported="true"
+            android:label="読み上げ状態">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/widget_status_info" />
+        </receiver>
 
         <service
             android:name=".SelectionReadService"

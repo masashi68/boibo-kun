@@ -1,10 +1,23 @@
 package jp.boibokun.tts;
 
+import android.Manifest;
 import android.accessibilityservice.AccessibilityService;
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.PendingIntent;
+import android.content.Context;
+import android.content.Intent;
+import android.content.pm.PackageManager;
+import android.graphics.Color;
 import android.graphics.PixelFormat;
 import android.graphics.Rect;
+import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
+import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
+import android.provider.Settings;
 import android.util.Log;
 import android.view.Gravity;
 import android.view.MotionEvent;
@@ -13,6 +26,7 @@ import android.view.accessibility.AccessibilityEvent;
 import android.view.accessibility.AccessibilityNodeInfo;
 import android.view.accessibility.AccessibilityWindowInfo;
 import android.widget.Button;
+import android.widget.TextView;
 
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
@@ -64,6 +78,11 @@ public class SelectionReadService extends AccessibilityService {
     static final String AUTO_KEY = "muse_auto_read";
     static final String AUTO_PACKAGE_KEY = "muse_auto_package"; // 手入力の対象パッケージ（部分一致）
     static final String AUTO_OWN_KEY = "muse_auto_read_own";   // 自分の文章も読む（既定オフ）
+    // 状態インジケータ（画面端の小さな「読」丸）。サービス有効時のみ出るので、
+    // 消えていたらオフと分かる。再生中はオレンジになる。既定オン。
+    static final String INDICATOR_KEY = "status_indicator";
+    static final String INDICATOR_X_KEY = "status_indicator_x"; // px、左端から
+    static final String INDICATOR_Y_KEY = "status_indicator_y"; // px、上端から
     // 既読ハッシュの永続化。generation はメイン画面の「既読履歴をクリア」で
     // 増え、サービス側は変化を検知して読み直す（クリア直後は表示中ブロックを
     // 既読登録し直すので読み直しにはならない）。
@@ -73,9 +92,87 @@ public class SelectionReadService extends AccessibilityService {
     // 自動読み上げ診断（直近数件をメイン画面に表示。候補テキストは先頭30文字まで）
     static final String DIAG_PREFS = "auto_diag";
     static final String DIAG_LOG_KEY = "log";
+    // アプリ更新でユーザー補助がオフにされた場合の検知・案内用。
+    // アプリ自身では再有効化できないため、通知とメイン画面警告で
+    // 1タップで設定へ戻れるようにする。
+    static final String SERVICE_CONNECTED_AT_KEY = "service_connected_at";
+    static final String SERVICE_DISCONNECTED_AT_KEY = "service_disconnected_at";
+    static final int SERVICE_OFF_NOTIFICATION_ID = 5401;
+    private static final String SERVICE_OFF_CHANNEL_ID = "service_off";
+
+    /** ユーザー補助サービスが設定上有効かどうか。 */
+    static boolean isServiceEnabled(Context context) {
+        String enabled = Settings.Secure.getString(
+                context.getContentResolver(),
+                Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES);
+        String component = context.getPackageName() + "/"
+                + SelectionReadService.class.getName();
+        String shortComponent = context.getPackageName() + "/.SelectionReadService";
+        return enabled != null
+                && (enabled.contains(component) || enabled.contains(shortComponent));
+    }
+
+    /** 通知権限があるか（Android 12以前は不要）。 */
+    static boolean canPostNotifications(Context context) {
+        return Build.VERSION.SDK_INT < 33
+                || context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
+                        == PackageManager.PERMISSION_GRANTED;
+    }
+
+    /**
+     * 「常駐読み上げがオフになりました」通知を出す。
+     * タップでユーザー補助設定を開く。権限が無ければ何もせず false。
+     */
+    static boolean notifyServiceOff(Context context) {
+        if (!canPostNotifications(context)) return false;
+        NotificationManager nm = (NotificationManager)
+                context.getSystemService(Context.NOTIFICATION_SERVICE);
+        if (nm == null) return false;
+        if (Build.VERSION.SDK_INT >= 26) {
+            NotificationChannel channel = new NotificationChannel(
+                    SERVICE_OFF_CHANNEL_ID, "常駐読み上げの状態",
+                    NotificationManager.IMPORTANCE_HIGH);
+            channel.setDescription("ユーザー補助サービスがオフになったときのお知らせ");
+            nm.createNotificationChannel(channel);
+        }
+        Intent settings = new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS);
+        settings.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        PendingIntent pending = PendingIntent.getActivity(context, 0, settings,
+                PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+        Notification.Builder builder = Build.VERSION.SDK_INT >= 26
+                ? new Notification.Builder(context, SERVICE_OFF_CHANNEL_ID)
+                : new Notification.Builder(context);
+        Notification notification = builder
+                .setSmallIcon(R.mipmap.ic_launcher)
+                .setContentTitle("常駐読み上げがオフになりました")
+                .setContentText("タップしてユーザー補助設定で「読み上げボイボ君（常駐読み上げ）」をオンに戻してください")
+                .setStyle(new Notification.BigTextStyle().bigText(
+                        "アプリの更新などでユーザー補助サービスがオフになった可能性があります。"
+                                + "タップしてユーザー補助設定を開き、"
+                                + "「読み上げボイボ君（常駐読み上げ）」をオンに戻してください。"))
+                .setContentIntent(pending)
+                .setAutoCancel(true)
+                .build();
+        nm.notify(SERVICE_OFF_NOTIFICATION_ID, notification);
+        return true;
+    }
+
+    /** サービスが戻ったらオフ通知を消す。 */
+    static void cancelServiceOffNotification(Context context) {
+        NotificationManager nm = (NotificationManager)
+                context.getSystemService(Context.NOTIFICATION_SERVICE);
+        if (nm != null) nm.cancel(SERVICE_OFF_NOTIFICATION_ID);
+    }
+
+    /** 切断を記録する（次回起動時の案内・更新検知に使う）。 */
+    static void recordServiceDisconnected(Context context) {
+        context.getSharedPreferences(AUTO_PREFS, Context.MODE_PRIVATE).edit()
+                .putLong(SERVICE_DISCONNECTED_AT_KEY, System.currentTimeMillis())
+                .apply();
+    }
     private static final int DIAG_MAX_LINES = 12;
-    private static final long AUTO_DEBOUNCE_MS = 300; // 最後の変化から静止を待つ
-    private static final long AUTO_DEBOUNCE_CAP_MS = 900; // 変化が続いてもこれ以上先延ばししない
+    private static final long AUTO_DEBOUNCE_MS = 150; // 最後の変化から静止を待つ
+    private static final long AUTO_DEBOUNCE_CAP_MS = 600; // 変化が続いてもこれ以上先延ばししない
     private static final int AUTO_MIN_CHARS = 20;      // これ未満のブロックは対象外
     private static final int AUTO_SEEN_MAX = 5000;     // 既読ハッシュ保持上限（永続化）
     // 上方向スクロール直後に初出したブロックを過去ログとみなす時間窓。
@@ -94,7 +191,10 @@ public class SelectionReadService extends AccessibilityService {
     private static final int AUTO_MAX_CHARS = 4000;    // 1回の自動読み上げ上限
     // 定期再スキャン: 添付カード表示等でウィンドウが再構成され、イベント
     // スキャンが候補なし／既読のみで終わっても取りこぼさないための保険。
-    private static final long AUTO_PERIODIC_MS = 1500;
+    // 対象アプリ前面時のみ0.5秒間隔。ただし候補集合が変わらない状態が
+    // 続いたら実質1.5秒間隔に間引いて電池・CPU負荷を抑える
+    // （イベントが来たら即座に通常頻度へ戻る）。
+    private static final long AUTO_PERIODIC_MS = 500;
     // 安定確認: 新規ブロックは同一内容を2回（350ms以上あけて、確認スキャンは
     // 0.4秒後）確認してから読む。ストリーミング途中の部分テキストを
     // 既読化・読み上げしないため。文末記号で終わる完成形らしいブロックは
@@ -107,11 +207,20 @@ public class SelectionReadService extends AccessibilityService {
     private static final long AUTO_PENDING_KEEP_MS = 10000; // 一時的に消えた候補の保持
     private static final int AUTO_QUEUE_MAX = 5;            // 再生中キューの上限
     private static final int AUTO_READ_TEXTS_MAX = 20;      // 接頭辞判定用の直近読み上げ保持
+    // 自己回復ウォッチドッグ: 「ふと気がつくと読み上げなくなってる」対策。
+    // 定期スキャンループの死亡・安定確認待ち／順序待ち／再生キューの詰まり・
+    // 再生中フラグの張り付きを検知して強制的に解消する。
+    private static final long AUTO_WATCHDOG_MS = 5000;      // ウォッチドッグ間隔
+    private static final long AUTO_STALL_MS = 10000;        // 詰まりとみなす時間
+    private static final long AUTO_PLAY_GRACE_MS = 15000;   // 再生想定時間への上乗せ
+    private static final long AUTO_PLAY_MIN_TIMEOUT_MS = 30000;
 
     private final Handler handler = new Handler(Looper.getMainLooper());
     private WindowManager windowManager;
     private Button button;
     private WindowManager.LayoutParams params;
+    private TextView indicator;
+    private WindowManager.LayoutParams indicatorParams;
     private String selectedText;
     private TextPlayer player;
     private final Runnable hideRunnable = this::hideButton;
@@ -141,6 +250,7 @@ public class SelectionReadService extends AccessibilityService {
         long firstSeenMs; // 成長チェーンの初出
         long enqueuedMs;  // キュー投入時刻（順序待ちの上限判定用）
         long seq;         // 同条件時の安定順序
+        String boundsLabel = ""; // 診断用位置（L/R/中心）
     }
     private final ArrayList<QueuedBlock> pendingAutoQueue = new ArrayList<>();
     private long autoQueueSeq = 0;
@@ -163,26 +273,41 @@ public class SelectionReadService extends AccessibilityService {
         String text;
         int top = Integer.MAX_VALUE;
         long firstSeenMs;
+        String boundsLabel = ""; // 診断用位置（L/R/中心）
     }
     private final LinkedHashMap<String, PendingBlock> pendingBlocks = new LinkedHashMap<>();
     // 候補ブロックとその画面上の位置・送信者ヒント（自分の発言の除外判定用）
     private static final class BlockInfo {
         String text;
         Rect bounds;      // 画面座標。取得できなければ null
+        // 祖先ノードの bounds（近い順、最大8段）。テキスト自体は全幅でも
+        // 親バブルが右寄せなら自分の発言と判定するために保持する。
+        List<Rect> ancestorBounds = new ArrayList<>();
+        Rect ownBounds;   // 自分の発言判定に一致した bounds（診断用）
         String hint = ""; // 祖先ノードの contentDescription 等（送信者判定用）
     }
     // 自分の発言判定（右寄せバブル）: 右端が画面右端近くにあり、左端が
-    // 画面左寄りでなく、中心が右に寄っているもの。アシスタント返信は
-    // 左端がほぼ画面左端（全幅でも中心は中央付近）なので除外されない。
-    // 長文の自分のメッセージはバブルが左へ伸びるため左端の閾値は低めにし、
-    // 中心の右寄りで判定する。
-    private static final float OWN_LEFT_MIN = 0.16f;
-    private static final float OWN_RIGHT_MIN = 0.86f;
-    private static final float OWN_CENTER_MIN = 0.55f;
+    // 画面左寄りでなく、中心が右に寄っているもの。
+    // 実測（2027-01-01 スクショ）: 自分のバブル L≈0.13 R≈0.96 中心≈0.55、
+    // アシスタント返信 L≈0.04 R≈0.89 中心≈0.47。旧閾値 L>=0.16 では
+    // 自分の長文バブルが漏れたため L>=0.10 / R>=0.90 / 中心>=0.52 に緩めた。
+    // 返信は L と中心の両方で条件を満たさないので除外されない。
+    private static final float OWN_LEFT_MIN = 0.10f;
+    private static final float OWN_RIGHT_MIN = 0.90f;
+    private static final float OWN_CENTER_MIN = 0.52f;
     // 直近に読み上げた本文（上限打ち切りで部分を読んだ後、完成形が来たら
     // 差分だけ読む／既読部分の再読を避けるため）
     private final ArrayDeque<String> recentReadTexts = new ArrayDeque<>();
     private boolean periodicRunning = false;
+    private boolean watchdogRunning = false;
+    private long lastPeriodicTickMs = 0;  // 定期ループが最後に回った時刻
+    private long lastScanAtMs = 0;        // 直近スキャン実行時刻（診断用）
+    private long autoPlayingSinceMs = 0;  // 自動読み上げ再生開始時刻（0=再生なし）
+    private long autoPlayingTimeoutMs = 0;
+    private long autoStopRequestedAtMs = 0; // ウォッチドッグが停止を要求した時刻
+    private String lastScanSignature = "";
+    private int unchangedPeriodicCount = 0;
+    private int periodicSkipCounter = 0;
     private String lastPeriodicDiagKey;
     private long lastPeriodicDiagAtMs = 0;
     // 次回スキャンは既読登録のみ。立つのはサービス再起動直後（初期値）と、
@@ -192,19 +317,66 @@ public class SelectionReadService extends AccessibilityService {
     private String lastWindowPackage;
     private boolean scanPending = false; // 予約済みスキャンがあるか（診断用）
     private long scanFirstScheduledAtMs = 0; // 最初の予約時刻（先延ばし上限用）
-    private final Runnable autoScanRunnable = () -> scanMuseWindow(false, false);
+    private final Runnable autoScanRunnable = () -> {
+        try {
+            scanMuseWindow(false, false);
+        } catch (Exception e) {
+            Log.e(TAG, "auto scan failed", e);
+            diag(lastWindowPackage, "scan",
+                    "スキャン例外(継続): " + e.getClass().getSimpleName(), null);
+        }
+    };
     private final Runnable periodicRunnable = new Runnable() {
         @Override
         public void run() {
-            if (!isAutoEnabled()) {
-                periodicRunning = false;
-                return;
+            lastPeriodicTickMs = System.currentTimeMillis();
+            try {
+                if (!isAutoEnabled()) {
+                    periodicRunning = false;
+                    return;
+                }
+                // 対象アプリが前面に見えているときだけ再スキャンする。
+                // 候補集合が3回連続で変わらなければ3回に2回休んで
+                // 実質1.5秒間隔にする（変化イベントで解除）。
+                // 署名は候補ハッシュ集合なので、新規ブロックが現れれば
+                // 必ず署名が変わり、間引き中でも次の実スキャンで検出する。
+                boolean backoff = unchangedPeriodicCount >= 3
+                        && pendingBlocks.isEmpty();
+                if (isTargetForeground()
+                        && (!backoff || (periodicSkipCounter++ % 3 == 0))) {
+                    scanMuseWindow(false, true);
+                }
+            } catch (Exception e) {
+                // 例外でループを死なせない（これが「いつの間にか止まる」の
+                // 主因になり得る）。診断に残して次回へ進む。
+                Log.e(TAG, "periodic scan failed", e);
+                diag(lastWindowPackage, "periodic",
+                        "定期スキャン例外(継続): " + e.getClass().getSimpleName(), null);
+            } finally {
+                if (isAutoEnabled()) {
+                    handler.postDelayed(this, AUTO_PERIODIC_MS);
+                } else {
+                    periodicRunning = false;
+                }
             }
-            // 対象アプリが前面に見えているときだけ再スキャンする
-            if (isTargetForeground()) {
-                scanMuseWindow(false, true);
+        }
+    };
+
+    /** 自己回復ウォッチドッグ本体。5秒ごとに詰まりを点検する。 */
+    private final Runnable watchdogRunnable = new Runnable() {
+        @Override
+        public void run() {
+            try {
+                if (isAutoEnabled()) runWatchdog();
+            } catch (Exception e) {
+                Log.e(TAG, "watchdog failed", e);
+            } finally {
+                if (isAutoEnabled()) {
+                    handler.postDelayed(this, AUTO_WATCHDOG_MS);
+                } else {
+                    watchdogRunning = false;
+                }
             }
-            handler.postDelayed(this, AUTO_PERIODIC_MS);
         }
     };
     private int baselineRetries = 0;
@@ -216,8 +388,16 @@ public class SelectionReadService extends AccessibilityService {
     @Override
     protected void onServiceConnected() {
         super.onServiceConnected();
+        getSharedPreferences(AUTO_PREFS, MODE_PRIVATE).edit()
+                .putLong(SERVICE_CONNECTED_AT_KEY, System.currentTimeMillis())
+                .apply();
+        cancelServiceOffNotification(this);
+        StatusWidgetProvider.refresh(this);
         windowManager = (WindowManager) getSystemService(WINDOW_SERVICE);
+        showIndicator();
         player = new TextPlayer(this, error -> handler.post(() -> {
+            autoPlayingSinceMs = 0;
+            autoStopRequestedAtMs = 0;
             if (error != null) Log.e(TAG, "read failed", error);
             hideButton();
             // 自動読み上げのキューがあれば表示順で続けて読む。割り込みはしない。
@@ -226,10 +406,18 @@ public class SelectionReadService extends AccessibilityService {
             } else {
                 pendingAutoQueue.clear();
             }
+            updateIndicator();
         }));
         // スイッチ／対象パッケージ変更を検知し、その時点の表示を即時に既読登録する
         // （デバウンス待ちの間に来た新規返信まで既読化しないため）
         prefsListener = (prefs, key) -> {
+            if (INDICATOR_KEY.equals(key)) {
+                if (isIndicatorEnabled()) {
+                    showIndicator();
+                } else {
+                    hideIndicator();
+                }
+            }
             if (AUTO_KEY.equals(key) || AUTO_PACKAGE_KEY.equals(key)) {
                 if (isAutoEnabled()) {
                     baselinePending = true;
@@ -244,7 +432,10 @@ public class SelectionReadService extends AccessibilityService {
                     scanPending = false;
                     handler.removeCallbacks(autoScanRunnable);
                     handler.removeCallbacks(periodicRunnable);
+                    handler.removeCallbacks(watchdogRunnable);
                     periodicRunning = false;
+                    watchdogRunning = false;
+                    autoPlayingSinceMs = 0;
                     pendingBlocks.clear();
                     pendingAutoQueue.clear();
                 }
@@ -414,6 +605,7 @@ public class SelectionReadService extends AccessibilityService {
     }
 
     private void scheduleAutoScan() {
+        unchangedPeriodicCount = 0; // 変化イベントで定期スキャン頻度を戻す
         scheduleAutoScan(AUTO_DEBOUNCE_MS);
     }
 
@@ -433,11 +625,130 @@ public class SelectionReadService extends AccessibilityService {
         handler.postDelayed(autoScanRunnable, delayMs);
     }
 
-    /** 定期再スキャン（1.5秒間隔）を開始する（多重起動防止）。 */
+    /** 定期再スキャン（0.5秒間隔）を開始する（多重起動防止）。 */
     private void ensurePeriodic() {
-        if (periodicRunning || !isAutoEnabled()) return;
-        periodicRunning = true;
-        handler.postDelayed(periodicRunnable, AUTO_PERIODIC_MS);
+        if (!isAutoEnabled()) return;
+        long now = System.currentTimeMillis();
+        if (periodicRunning && lastPeriodicTickMs > 0
+                && now - lastPeriodicTickMs > AUTO_STALL_MS) {
+            // ループが死んでいるのにフラグだけ立っている状態を解消する
+            handler.removeCallbacks(periodicRunnable);
+            periodicRunning = false;
+            diag(lastWindowPackage, "watchdog",
+                    "定期スキャンループ停止を検知し再開(直近スキャン "
+                            + timeLabel(lastScanAtMs) + ")", null);
+        }
+        if (!periodicRunning) {
+            periodicRunning = true;
+            lastPeriodicTickMs = now;
+            handler.postDelayed(periodicRunnable, AUTO_PERIODIC_MS);
+        }
+        if (!watchdogRunning) {
+            watchdogRunning = true;
+            handler.postDelayed(watchdogRunnable, AUTO_WATCHDOG_MS);
+        }
+    }
+
+    private String timeLabel(long ms) {
+        if (ms <= 0) return "なし";
+        return new java.text.SimpleDateFormat("HH:mm:ss", Locale.US)
+                .format(new java.util.Date(ms));
+    }
+
+    /**
+     * 詰まりの自己回復:
+     * - 定期ループ死亡 → 再開
+     * - 安定確認待ちが10秒以上進まない → 強制確定してキューへ
+     * - 再生キュー先頭が10秒以上開始されない（順序待ち等）→ 強制開始
+     * - 再生中フラグが想定時間+余裕を超えて張り付く → 停止要求、
+     *   それでも解除されなければ強制リセットして次へ進む
+     */
+    private void runWatchdog() {
+        long now = System.currentTimeMillis();
+        ensurePeriodic();
+        updateIndicator(); // 再生状態の色ずれを定期的に直す
+        boolean playing = player != null && player.isPlaying();
+
+        // 再生中フラグの張り付き
+        if (playing && autoPlayingSinceMs > 0
+                && now - autoPlayingSinceMs > autoPlayingTimeoutMs) {
+            if (autoStopRequestedAtMs == 0) {
+                autoStopRequestedAtMs = now;
+                diag(lastWindowPackage, "watchdog",
+                        "再生タイムアウトで停止要求(再生"
+                                + ((now - autoPlayingSinceMs) / 1000) + "秒 直近スキャン "
+                                + timeLabel(lastScanAtMs) + ")", null);
+                player.stop();
+            } else if (now - autoStopRequestedAtMs > 3000) {
+                diag(lastWindowPackage, "watchdog",
+                        "再生フラグを強制リセット(直近スキャン "
+                                + timeLabel(lastScanAtMs) + ")", null);
+                player.forceReset();
+                autoPlayingSinceMs = 0;
+                autoStopRequestedAtMs = 0;
+                playing = false;
+            }
+        }
+
+        // 安定確認待ちの強制確定（画面から消えたまま等で進まないもの）
+        if (!pendingBlocks.isEmpty()) {
+            loadSeenIfNeeded();
+            Iterator<Map.Entry<String, PendingBlock>> it =
+                    pendingBlocks.entrySet().iterator();
+            boolean enqueued = false;
+            while (it.hasNext()) {
+                Map.Entry<String, PendingBlock> e = it.next();
+                PendingBlock pb = e.getValue();
+                if (now - pb.firstSeenMs <= AUTO_STALL_MS) continue;
+                it.remove();
+                if (seenHashes.contains(e.getKey())
+                        || isCoveredByRecentRead(pb.text)) {
+                    diag(lastWindowPackage, "watchdog",
+                            "安定確認待ちを破棄(既読/包含 " 
+                                    + ((now - pb.firstSeenMs) / 1000) + "秒)", pb.text);
+                    continue;
+                }
+                markSeen(e.getKey());
+                QueuedBlock qb = new QueuedBlock();
+                qb.text = pb.text;
+                qb.top = pb.top;
+                qb.firstSeenMs = pb.firstSeenMs;
+                qb.enqueuedMs = now;
+                qb.seq = autoQueueSeq++;
+                pendingAutoQueue.add(qb);
+                rememberReadText(pb.text);
+                enqueued = true;
+                diag(lastWindowPackage, "watchdog",
+                        "安定確認待ちを強制確定(" 
+                                + ((now - pb.firstSeenMs) / 1000) + "秒 直近スキャン "
+                                + timeLabel(lastScanAtMs) + ")", pb.text);
+            }
+            if (enqueued) {
+                pendingAutoQueue.sort(Comparator
+                        .comparingLong((QueuedBlock q) -> q.firstSeenMs)
+                        .thenComparingInt(q -> q.top)
+                        .thenComparingLong(q -> q.seq));
+                while (pendingAutoQueue.size() > AUTO_QUEUE_MAX) {
+                    pendingAutoQueue.remove(0);
+                }
+                persistSeen();
+            }
+        }
+
+        // 再生キューの詰まり（順序待ちが解けない等）
+        if (!pendingAutoQueue.isEmpty() && !playing) {
+            QueuedBlock head = pendingAutoQueue.get(0);
+            if (now - head.enqueuedMs > AUTO_STALL_MS) {
+                diag(lastWindowPackage, "watchdog",
+                        "再生キュー詰まりを強制開始(待ち"
+                                + ((now - head.enqueuedMs) / 1000) + "秒 直近スキャン "
+                                + timeLabel(lastScanAtMs) + ")", head.text);
+                pendingAutoQueue.remove(0);
+                startAutoRead(head.text);
+            } else {
+                tryStartQueuedAutoRead();
+            }
+        }
     }
 
     /**
@@ -475,7 +786,8 @@ public class SelectionReadService extends AccessibilityService {
         if (key.equals(lastPeriodicDiagKey) && now - lastPeriodicDiagAtMs < 30_000) return;
         lastPeriodicDiagKey = key;
         lastPeriodicDiagAtMs = now;
-        diag(pkg, "periodic", result, candidate);
+        diag(pkg, "periodic",
+                result + " (直近スキャン " + timeLabel(lastScanAtMs) + ")", candidate);
     }
 
     /**
@@ -534,9 +846,15 @@ public class SelectionReadService extends AccessibilityService {
     }
 
     private void scanMuseWindow(boolean baselineOnly, boolean periodic) {
+        lastScanAtMs = System.currentTimeMillis();
         loadSeenIfNeeded();
         try {
             scanMuseWindowInternal(baselineOnly, periodic);
+        } catch (Exception e) {
+            Log.e(TAG, "scan failed", e);
+            diag(lastWindowPackage, periodic ? "periodic" : "scan",
+                    "スキャン例外(継続): " + e.getClass().getSimpleName()
+                            + " 直近スキャン " + timeLabel(lastScanAtMs), null);
         } finally {
             persistSeen();
         }
@@ -578,6 +896,20 @@ public class SelectionReadService extends AccessibilityService {
             LinkedHashMap<String, BlockInfo> blocks = new LinkedHashMap<>();
             collectBlocks(root, 0, blocks, new int[]{0}, "");
             List<BlockInfo> kept = dropContained(blocks);
+            // 定期スキャンの間引き判定用に候補集合の署名を更新する。
+            // イベントスキャンでも更新し、間引きが新規出現を見逃さない
+            // ようにする（署名=候補ハッシュ集合なので新規ブロックで
+            // 必ず変わり、unchanged がリセットされて通常頻度に戻る）。
+            {
+                StringBuilder sig = new StringBuilder();
+                for (BlockInfo b : kept) sig.append(hashOf(b.text)).append(',');
+                if (sig.toString().equals(lastScanSignature)) {
+                    if (periodic) unchangedPeriodicCount++;
+                } else {
+                    lastScanSignature = sig.toString();
+                    unchangedPeriodicCount = 0;
+                }
+            }
             Rect rootBounds = new Rect();
             root.getBoundsInScreen(rootBounds);
             int screenWidth = rootBounds.width() > 0 ? rootBounds.width()
@@ -607,8 +939,21 @@ public class SelectionReadService extends AccessibilityService {
             boolean readOwn = getSharedPreferences(AUTO_PREFS, MODE_PRIVATE)
                     .getBoolean(AUTO_OWN_KEY, false);
             for (BlockInfo info : kept) {
-                String block = info.text;
-                String hash = hashOf(block);
+                String rawBlock = info.text;
+                // URLとリンクプレビュー部分を除いた本文を読む。
+                // ハッシュは原文で取り、既読判定を安定させる。
+                String block = cleanForReading(rawBlock);
+                String hash = hashOf(rawBlock);
+                if (block.length() < 5) {
+                    if (!seenHashes.contains(hash)) {
+                        markSeen(hash);
+                        diag(pkg, periodic ? "periodic" : "scan",
+                                "カード文言として除外(URL/リンクプレビューのみ)",
+                                rawBlock);
+                    }
+                    pendingBlocks.remove(hash);
+                    continue;
+                }
                 if (seenHashes.contains(hash)) {
                     // 過去ログとして既読登録した直後（10秒以内）に、画面
                     // 下部で再確認でき、上方向スクロール中でなければ
@@ -705,12 +1050,17 @@ public class SelectionReadService extends AccessibilityService {
                     rb.text = block;
                     rb.top = pb.top;
                     rb.firstSeenMs = pb.firstSeenMs;
+                    rb.boundsLabel = boundsLabel(info, screenWidth);
                     ready.add(rb);
                     markSeen(hash);
                     pendingBlocks.remove(hash);
                     if (capped && !stable) {
                         diag(pkg, periodic ? "periodic" : "scan",
                                 "安定待ち上限で確定", block);
+                    }
+                    if (!block.equals(rawBlock)) {
+                        diag(pkg, periodic ? "periodic" : "scan",
+                                "URL/プレビューを除去して読む", block);
                     }
                 } else {
                     unstable++;
@@ -757,6 +1107,7 @@ public class SelectionReadService extends AccessibilityService {
                             ? diff.substring(0, AUTO_MAX_CHARS) : diff;
                     d.top = rb.top;
                     d.firstSeenMs = rb.firstSeenMs;
+                    d.boundsLabel = rb.boundsLabel;
                     toRead.add(d);
                 }
                 rememberReadText(rb.text);
@@ -777,6 +1128,7 @@ public class SelectionReadService extends AccessibilityService {
                 qb.firstSeenMs = rb.firstSeenMs;
                 qb.enqueuedMs = now;
                 qb.seq = autoQueueSeq++;
+                qb.boundsLabel = rb.boundsLabel;
                 pendingAutoQueue.add(qb);
             }
             pendingAutoQueue.sort(Comparator
@@ -804,8 +1156,38 @@ public class SelectionReadService extends AccessibilityService {
      * 表記・進行中ステータスの場合だけ除外し、本文中にそれらを含む
      * 通常の返信文は除外しない。
      */
+    /**
+     * 読み上げ用にURLとリンクプレビュー部分を除去する。
+     * 例:「Releaseも付けたのだ。 https://github.com/... APK付き…なのだ。
+     * New Release v0.5.0 … github.com」→ 本文だけ残す。
+     * プレビューだけのブロックは空に近い文字列になる。
+     */
+    private String cleanForReading(String block) {
+        String t = block;
+        // プレビューカードらしい末尾を切り落とす（本文の句点より後にある場合）
+        String[] markers = {"New Release", "Contributor", "github.com"};
+        for (String marker : markers) {
+            int idx = t.indexOf(marker);
+            if (idx > 0 && t.substring(0, idx).contains("。")) {
+                t = t.substring(0, idx);
+            }
+        }
+        // URL除去
+        t = t.replaceAll("(?i)https?://\\S+", " ");
+        t = t.replaceAll("(?i)www\\.\\S+", " ");
+        // 末尾に残ったドメイン表記だけのトークンを除去
+        t = t.replaceAll("(?i)\\s+[\\w-]+\\.(com|jp|net|org|io|gg|dev|app)\\s*$", "");
+        return t.replaceAll("\\s+", " ").trim();
+    }
+
     private String cardUiReason(String block) {
         String t = block.trim();
+        // リンクプレビューカードだけのブロック（本文の句点なし）
+        if (!t.contains("。") && (t.contains("New Release")
+                || t.contains("Contributor")
+                || t.toLowerCase(Locale.ROOT).endsWith("github.com"))) {
+            return "リンクプレビュー";
+        }
         // ライブワーク表示（例:「ずん / SelectionReadService を編集中」）。
         // ブロック全体が短く、進行中ステータスで終わるものだけ除外する。
         // 句点を含む通常の返信文は対象外。
@@ -819,13 +1201,50 @@ public class SelectionReadService extends AccessibilityService {
                         || t.toLowerCase(Locale.ROOT).endsWith("editing"))) {
             return "作業中ステータス";
         }
-        // 保存・ダウンロード完了系のシステム/カード文言（ブロック全体が短い定型文）
-        if (t.length() <= 40 && (t.contains("ダウンロードに保存されました")
-                || t.contains("保存されました") || t.contains("ダウンロード完了")
-                || t.contains("ダウンロードが完了") || t.contains("保存しました")
-                || t.toLowerCase(Locale.ROOT).contains("download complete")
-                || t.toLowerCase(Locale.ROOT).contains("saved to downloads"))) {
-            return "保存通知";
+        // ダウンロードカードの文言（「ダウンロード中」「ダウンロードに
+        // 保存されました」等）。単体だけでなく、ファイル名・サイズ・
+        // 保存通知が結合したブロックも、全体がカード文言で構成される
+        // なら除外する（v0.5.4で結合形が40字制限をすり抜けて読まれた）。
+        // 句点のある通常の返信文（文として「ダウンロード」を含む長文）は
+        // 除外しない: 句点が途中にある、または定型文・ファイル名・
+        // サイズ等を取り除いても本文が残る場合は読む。
+        String[] dlPhrases = {
+                "ダウンロードに保存されました", "ダウンロードに保存しました",
+                "ダウンロードが完了しました", "ダウンロードが完了",
+                "ダウンロードしています", "ダウンロードできませんでした",
+                "ダウンロードに失敗しました", "ダウンロードに失敗",
+                "ダウンロード完了", "ダウンロード中",
+                "保存されました", "保存しました",
+                "saved to downloads", "download complete", "downloading"};
+        String lowerT = t.toLowerCase(Locale.ROOT);
+        boolean hasDlPhrase = false;
+        for (String phrase : dlPhrases) {
+            if (lowerT.contains(phrase)) { hasDlPhrase = true; break; }
+        }
+        if (hasDlPhrase) {
+            // 句点・感嘆符が文末以外にある＝文らしい返信
+            boolean sentenceLike = false;
+            for (int i = 0; i < t.length() - 1; i++) {
+                if ("。！？!?".indexOf(t.charAt(i)) >= 0) {
+                    sentenceLike = true;
+                    break;
+                }
+            }
+            // 定型文・ファイル名・サイズ・進捗・区切り記号を取り除いた残り
+            String rest = lowerT;
+            for (String phrase : dlPhrases) rest = rest.replace(phrase, " ");
+            rest = rest.replaceAll(
+                    "[\\w.\\-]+\\.(apk|mp3|wav|m4a|pdf|zip|png|jpe?g|gif|webp"
+                            + "|mp4|mov|txt|md|csv|json|docx|xlsx|pptx)\\b", " ");
+            rest = rest.replaceAll("[0-9][0-9,.]*\\s*(b|kb|mb|gb|tb|%)", " ");
+            rest = rest.replaceAll("\\b(apk|pdf|zip|mp3|mp4)\\b", " ");
+            rest = rest.replaceAll("[\\s、。・…:：\\-—_/()\\[\\]「」]+", "");
+            if (!sentenceLike && t.length() <= 60 && rest.length() <= 8) {
+                return "ダウンロードカード";
+            }
+            if (t.length() <= 160 && rest.length() <= 8) {
+                return "ダウンロードカード(結合)";
+            }
         }
         // サイズ表記だけの行（例: 105 MB / 1.2 GB / 500 KB）
         if (t.matches("(?i)^[0-9][0-9,.]*\\s*(B|KB|MB|GB|TB)$")) {
@@ -1012,17 +1431,25 @@ public class SelectionReadService extends AccessibilityService {
         }
         pendingAutoQueue.remove(0);
         long elapsed = now - head.firstSeenMs;
-        diag(lastWindowPackage, "scan", "再生開始 初出から" + elapsed + "ms",
-                head.text);
+        diag(lastWindowPackage, "scan", "再生開始 初出から" + elapsed + "ms "
+                + head.boundsLabel, head.text);
         startAutoRead(head.text);
     }
 
     private void startAutoRead(String text) {
+        // 再生想定時間: 1文字あたり約300msを速度%で割った値+余裕。
+        // これを超えて再生中フラグが張り付いたらウォッチドッグが解除する。
+        int speed = Math.max(50, VoicePrefs.speedPercent(this));
+        autoPlayingTimeoutMs = Math.max(AUTO_PLAY_MIN_TIMEOUT_MS,
+                text.length() * 300L * 100L / speed + AUTO_PLAY_GRACE_MS);
+        autoPlayingSinceMs = System.currentTimeMillis();
+        autoStopRequestedAtMs = 0;
         selectedText = text;
         showButton();
         handler.removeCallbacks(hideRunnable); // 再生中は消さない
         if (button != null) button.setText("止める");
         player.start(text);
+        updateIndicator();
     }
 
     /**
@@ -1034,8 +1461,24 @@ public class SelectionReadService extends AccessibilityService {
     private void collectBlocks(AccessibilityNodeInfo node, int depth,
                                LinkedHashMap<String, BlockInfo> out, int[] budget,
                                String ancestorHint) {
+        collectBlocks(node, depth, out, budget, ancestorHint, new ArrayList<>());
+    }
+
+    private void collectBlocks(AccessibilityNodeInfo node, int depth,
+                               LinkedHashMap<String, BlockInfo> out, int[] budget,
+                               String ancestorHint, List<Rect> ancestorBounds) {
         if (node == null || depth > 40 || budget[0]++ > 2000) return;
         String hint = ancestorHint;
+        Rect nodeBounds = new Rect();
+        node.getBoundsInScreen(nodeBounds);
+        List<Rect> childAncestors = new ArrayList<>();
+        if (nodeBounds.width() > 0 && nodeBounds.height() > 0) {
+            childAncestors.add(nodeBounds);
+        }
+        for (Rect r : ancestorBounds) {
+            if (childAncestors.size() >= 8) break;
+            childAncestors.add(r);
+        }
         if (node.isVisibleToUser() && !node.isEditable() && !node.isPassword()) {
             // WebView/Compose系は text が空で contentDescription に本文がある
             // 場合があるため、長い方を採用する
@@ -1045,9 +1488,8 @@ public class SelectionReadService extends AccessibilityService {
             if (best.length() >= AUTO_MIN_CHARS && hasEnoughLetters(best)) {
                 BlockInfo info = new BlockInfo();
                 info.text = best;
-                Rect r = new Rect();
-                node.getBoundsInScreen(r);
-                info.bounds = r.width() > 0 ? r : null;
+                info.bounds = nodeBounds.width() > 0 ? nodeBounds : null;
+                info.ancestorBounds = new ArrayList<>(ancestorBounds);
                 info.hint = ancestorHint;
                 BlockInfo prev = out.get(best);
                 if (prev == null || leftOf(info) < leftOf(prev)) {
@@ -1062,7 +1504,7 @@ public class SelectionReadService extends AccessibilityService {
         for (int i = 0; i < node.getChildCount(); i++) {
             AccessibilityNodeInfo child = node.getChild(i);
             if (child != null) {
-                collectBlocks(child, depth + 1, out, budget, hint);
+                collectBlocks(child, depth + 1, out, budget, hint, childAncestors);
                 child.recycle();
             }
         }
@@ -1083,9 +1525,26 @@ public class SelectionReadService extends AccessibilityService {
                 || hint.contains("あなたが送信") || hint.contains("自分のメッセージ")) {
             return true;
         }
-        if (info.bounds == null || screenWidth <= 0) return false;
-        float left = (float) info.bounds.left / screenWidth;
-        float right = (float) info.bounds.right / screenWidth;
+        if (screenWidth <= 0) return false;
+        // テキストノード自体に加え、祖先（親バブル）の bounds も見る。
+        // 全幅コンテナは L≈0・中心≈0.5 で条件を満たさないため誤判定しない。
+        if (matchesOwnBounds(info.bounds, screenWidth)) {
+            info.ownBounds = info.bounds;
+            return true;
+        }
+        for (Rect r : info.ancestorBounds) {
+            if (matchesOwnBounds(r, screenWidth)) {
+                info.ownBounds = r;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private boolean matchesOwnBounds(Rect r, int screenWidth) {
+        if (r == null || r.width() <= 0) return false;
+        float left = (float) r.left / screenWidth;
+        float right = (float) r.right / screenWidth;
         float center = (left + right) / 2f;
         return left >= OWN_LEFT_MIN && right >= OWN_RIGHT_MIN
                 && center >= OWN_CENTER_MIN;
@@ -1145,10 +1604,20 @@ public class SelectionReadService extends AccessibilityService {
 
     /** 診断用にブロック位置を画面幅比で表す。 */
     private String boundsLabel(BlockInfo info, int screenWidth) {
-        if (info.bounds == null || screenWidth <= 0) return "位置不明";
-        return String.format(Locale.US, "L=%.2f R=%.2f",
-                (float) info.bounds.left / screenWidth,
-                (float) info.bounds.right / screenWidth);
+        if (screenWidth <= 0) return "位置不明";
+        String label = rectLabel(info.bounds, screenWidth);
+        if (info.ownBounds != null && info.ownBounds != info.bounds) {
+            label += " バブル" + rectLabel(info.ownBounds, screenWidth);
+        }
+        return label;
+    }
+
+    private String rectLabel(Rect r, int screenWidth) {
+        if (r == null) return "位置不明";
+        float left = (float) r.left / screenWidth;
+        float right = (float) r.right / screenWidth;
+        return String.format(Locale.US, "L=%.2f R=%.2f C=%.2f",
+                left, right, (left + right) / 2f);
     }
 
     private String flatten(CharSequence cs) {
@@ -1267,6 +1736,127 @@ public class SelectionReadService extends AccessibilityService {
         return null;
     }
 
+    // ---- 状態インジケータ（画面端の小さな「読」丸） ----
+    // サービス有効時のみ表示されるので、消えていたらオフと分かる。
+    // 待機中は緑、再生中はオレンジ。ドラッグで移動でき位置を覚える。
+    // タップでメイン画面を開く。既存の「読む/止める」ボタン（右端）と
+    // 干渉しないよう初期位置は左端に置く。
+
+    private boolean isIndicatorEnabled() {
+        return getSharedPreferences(AUTO_PREFS, MODE_PRIVATE)
+                .getBoolean(INDICATOR_KEY, true);
+    }
+
+    private void showIndicator() {
+        if (!isIndicatorEnabled() || windowManager == null) return;
+        if (indicator != null) {
+            updateIndicator();
+            return;
+        }
+        float density = getResources().getDisplayMetrics().density;
+        int size = (int) (32 * density);
+        TextView view = new TextView(this);
+        view.setText("読");
+        view.setTextColor(Color.WHITE);
+        view.setTextSize(14);
+        view.setTypeface(Typeface.DEFAULT_BOLD);
+        view.setGravity(Gravity.CENTER);
+        android.content.SharedPreferences prefs =
+                getSharedPreferences(AUTO_PREFS, MODE_PRIVATE);
+        indicatorParams = new WindowManager.LayoutParams(
+                size, size,
+                WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
+                PixelFormat.TRANSLUCENT);
+        indicatorParams.gravity = Gravity.TOP | Gravity.START;
+        indicatorParams.x = prefs.getInt(INDICATOR_X_KEY, (int) (8 * density));
+        indicatorParams.y = prefs.getInt(INDICATOR_Y_KEY, (int) (140 * density));
+        installIndicatorDrag(view);
+        try {
+            windowManager.addView(view, indicatorParams);
+            indicator = view;
+        } catch (Exception e) {
+            Log.e(TAG, "indicator add failed", e);
+            indicator = null;
+            return;
+        }
+        updateIndicator();
+    }
+
+    private void hideIndicator() {
+        if (indicator != null) {
+            try {
+                windowManager.removeView(indicator);
+            } catch (Exception ignored) {
+            }
+            indicator = null;
+        }
+    }
+
+    /** 再生状態に合わせてインジケータの色を変える（待機=緑、再生中=オレンジ）。 */
+    private void updateIndicator() {
+        if (indicator == null) return;
+        boolean playing = player != null && player.isPlaying();
+        GradientDrawable bg = new GradientDrawable();
+        bg.setShape(GradientDrawable.OVAL);
+        bg.setColor(playing
+                ? Color.argb(220, 240, 140, 20)
+                : Color.argb(200, 46, 158, 59));
+        bg.setStroke((int) (1.5f * getResources().getDisplayMetrics().density),
+                Color.argb(180, 255, 255, 255));
+        indicator.setBackground(bg);
+    }
+
+    /** インジケータのドラッグ移動（タップと判別。タップはメイン画面を開く）。 */
+    private void installIndicatorDrag(TextView view) {
+        final int[] start = new int[4]; // params.x, params.y, rawX, rawY
+        final boolean[] dragged = {false};
+        view.setOnTouchListener((v, ev) -> {
+            switch (ev.getActionMasked()) {
+                case MotionEvent.ACTION_DOWN:
+                    start[0] = indicatorParams.x;
+                    start[1] = indicatorParams.y;
+                    start[2] = (int) ev.getRawX();
+                    start[3] = (int) ev.getRawY();
+                    dragged[0] = false;
+                    return true;
+                case MotionEvent.ACTION_MOVE:
+                    int dx = (int) ev.getRawX() - start[2];
+                    int dy = (int) ev.getRawY() - start[3];
+                    if (Math.abs(dx) > 24 || Math.abs(dy) > 24) {
+                        dragged[0] = true;
+                    }
+                    if (dragged[0]) {
+                        // gravity は TOP|START なので x は左端からの距離
+                        indicatorParams.x = Math.max(0, start[0] + dx);
+                        indicatorParams.y = Math.max(0, start[1] + dy);
+                        try {
+                            windowManager.updateViewLayout(indicator, indicatorParams);
+                        } catch (Exception ignored) {
+                        }
+                    }
+                    return true;
+                case MotionEvent.ACTION_UP:
+                    if (dragged[0]) {
+                        getSharedPreferences(AUTO_PREFS, MODE_PRIVATE).edit()
+                                .putInt(INDICATOR_X_KEY, indicatorParams.x)
+                                .putInt(INDICATOR_Y_KEY, indicatorParams.y)
+                                .apply();
+                    } else {
+                        Intent main = new Intent(this, MainActivity.class);
+                        main.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                        try {
+                            startActivity(main);
+                        } catch (Exception ignored) {
+                        }
+                    }
+                    return true;
+                default:
+                    return false;
+            }
+        });
+    }
+
     private void showButton() {
         handler.removeCallbacks(hideRunnable);
         if (button == null) {
@@ -1324,6 +1914,7 @@ public class SelectionReadService extends AccessibilityService {
         handler.removeCallbacks(hideRunnable); // 再生中は消さない
         if (button != null) button.setText("止める");
         player.start(selectedText);
+        updateIndicator();
     }
 
     /** ボタンをドラッグで動かせるようにする（タップと判別）。 */
@@ -1373,6 +1964,11 @@ public class SelectionReadService extends AccessibilityService {
 
     @Override
     public boolean onUnbind(android.content.Intent intent) {
+        // 意図せず切れた可能性を記録し、自動読み上げがオンなら通知で知らせる。
+        // （更新時はプロセスごと落とされ onUnbind が来ないこともあるため、
+        //   PackageReplacedReceiver 側でも検知する）
+        recordServiceDisconnected(this);
+        if (isAutoEnabled()) notifyServiceOff(this);
         if (prefsListener != null) {
             getSharedPreferences(AUTO_PREFS, MODE_PRIVATE)
                     .unregisterOnSharedPreferenceChangeListener(prefsListener);
@@ -1381,7 +1977,9 @@ public class SelectionReadService extends AccessibilityService {
         pendingAutoQueue.clear();
         pendingBlocks.clear();
         handler.removeCallbacks(periodicRunnable);
+        handler.removeCallbacks(watchdogRunnable);
         periodicRunning = false;
+        watchdogRunning = false;
         if (scanPending) {
             diag(lastWindowPackage, "scan", "スキャン取消(サービス終了)", null);
             scanPending = false;
@@ -1389,6 +1987,19 @@ public class SelectionReadService extends AccessibilityService {
         handler.removeCallbacks(autoScanRunnable);
         if (player != null) player.shutdown();
         hideButton();
+        hideIndicator();
+        StatusWidgetProvider.refresh(this);
         return super.onUnbind(intent);
+    }
+
+    @Override
+    public void onDestroy() {
+        recordServiceDisconnected(this);
+        if (isAutoEnabled() && !isServiceEnabled(this)) {
+            notifyServiceOff(this);
+        }
+        hideIndicator();
+        StatusWidgetProvider.refresh(this);
+        super.onDestroy();
     }
 }

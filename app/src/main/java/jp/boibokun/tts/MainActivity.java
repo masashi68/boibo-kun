@@ -1,10 +1,15 @@
 package jp.boibokun.tts;
 
+import android.Manifest;
 import android.app.Activity;
 import android.content.Intent;
+import android.graphics.Color;
+import android.graphics.Typeface;
+import android.os.Build;
 import android.os.Bundle;
 import android.provider.Settings;
 import android.speech.tts.TextToSpeech;
+import android.view.View;
 import android.view.ViewGroup;
 import android.widget.Button;
 import android.widget.EditText;
@@ -29,6 +34,10 @@ public class MainActivity extends Activity {
     private TextView speedLabel;
     private TextView seenCount;
     private Button testButton;
+    private LinearLayout serviceBanner;
+    private TextView serviceBannerText;
+    private Button serviceBannerButton;
+    private Button notificationPermissionButton;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -47,6 +56,26 @@ public class MainActivity extends Activity {
         credit = new TextView(this);
         layout.addView(credit);
         updateCredit();
+
+        // 常駐読み上げ（ユーザー補助）の状態を最上部に大きく出す。
+        // アプリ更新でオフにされても、ここから1タップで設定へ戻れる。
+        serviceBanner = new LinearLayout(this);
+        serviceBanner.setOrientation(LinearLayout.VERTICAL);
+        int bannerPad = (int) (12 * getResources().getDisplayMetrics().density);
+        serviceBanner.setPadding(bannerPad, bannerPad, bannerPad, bannerPad);
+        serviceBannerText = new TextView(this);
+        serviceBannerText.setTextSize(18);
+        serviceBannerText.setTypeface(Typeface.DEFAULT_BOLD);
+        serviceBanner.addView(serviceBannerText);
+        serviceBannerButton = new Button(this);
+        serviceBannerButton.setText("ユーザー補助設定を開く");
+        serviceBannerButton.setOnClickListener(v -> openAccessibilitySettings());
+        serviceBanner.addView(serviceBannerButton);
+        notificationPermissionButton = new Button(this);
+        notificationPermissionButton.setText("オフになったら通知で知らせる（通知を許可）");
+        notificationPermissionButton.setOnClickListener(v -> requestNotificationPermission());
+        serviceBanner.addView(notificationPermissionButton);
+        layout.addView(serviceBanner);
 
         status = new TextView(this);
         status.setText("状態: 未初期化（初回は辞書とモデルの展開に少し時間がかかります）");
@@ -134,13 +163,7 @@ public class MainActivity extends Activity {
         layout.addView(accessibilityStatus);
         Button accessibilityButton = new Button(this);
         accessibilityButton.setText("ユーザー補助設定を開く");
-        accessibilityButton.setOnClickListener(v -> {
-            try {
-                startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS));
-            } catch (Exception e) {
-                Toast.makeText(this, "設定を開けませんでした: " + e, Toast.LENGTH_LONG).show();
-            }
-        });
+        accessibilityButton.setOnClickListener(v -> openAccessibilitySettings());
         layout.addView(accessibilityButton);
         TextView residentHowto = new TextView(this);
         residentHowto.setText("有効にすると、ブラウザ等の他アプリでテキストを選択したときに"
@@ -152,6 +175,26 @@ public class MainActivity extends Activity {
                 + "その場合は 設定 > アプリ > 読み上げボイボ君 > 右上メニュー >「制限付き設定を許可」"
                 + "を先に行ってから、もう一度有効化してください。");
         layout.addView(residentHowto);
+        Switch indicatorSwitch = new Switch(this);
+        indicatorSwitch.setText("状態インジケータを表示（画面端の「読」丸）");
+        android.content.SharedPreferences indicatorPrefs =
+                getSharedPreferences(SelectionReadService.AUTO_PREFS, MODE_PRIVATE);
+        indicatorSwitch.setChecked(indicatorPrefs.getBoolean(
+                SelectionReadService.INDICATOR_KEY, true));
+        indicatorSwitch.setOnCheckedChangeListener((v, checked) -> indicatorPrefs.edit()
+                .putBoolean(SelectionReadService.INDICATOR_KEY, checked).apply());
+        layout.addView(indicatorSwitch);
+        TextView indicatorNote = new TextView(this);
+        indicatorNote.setText("常駐読み上げが有効な間、画面端に小さな「読」丸が出ます"
+                + "（待機中は緑、再生中はオレンジ。ドラッグで移動、タップでこの画面）。"
+                + "丸が消えていたら常駐読み上げがオフです。邪魔な場合は上のスイッチで消せます。\n"
+                + "ホーム画面ウィジェット「読み上げ状態」を置くと、オフのときも"
+                + "「読み上げ OFF」と灰色で表示され、タップで設定へ飛べます。\n"
+                + "※ユーザー補助のショートカットボタン（画面端の浮動ボタン）は"
+                + "オン/オフで見た目が変わらず、間違って押すと止まってしまいます。"
+                + "ユーザー補助設定でショートカット自体をオフにしておくのがおすすめです"
+                + "（本体のスイッチだけオンにしてください）。");
+        layout.addView(indicatorNote);
         updateAccessibilityStatus();
 
         TextView autoTitle = new TextView(this);
@@ -163,8 +206,21 @@ public class MainActivity extends Activity {
         android.content.SharedPreferences autoPrefs =
                 getSharedPreferences(SelectionReadService.AUTO_PREFS, MODE_PRIVATE);
         autoSwitch.setChecked(autoPrefs.getBoolean(SelectionReadService.AUTO_KEY, false));
-        autoSwitch.setOnCheckedChangeListener((v, checked) -> autoPrefs.edit()
-                .putBoolean(SelectionReadService.AUTO_KEY, checked).apply());
+        autoSwitch.setOnCheckedChangeListener((v, checked) -> {
+            autoPrefs.edit()
+                    .putBoolean(SelectionReadService.AUTO_KEY, checked).apply();
+            if (checked) {
+                // 更新でサービスがオフになったときに気づけるよう通知許可を求める
+                requestNotificationPermission();
+                if (!SelectionReadService.isServiceEnabled(this)) {
+                    Toast.makeText(this,
+                            "常駐読み上げ（ユーザー補助）がオフです。"
+                                    + "上のボタンからオンに戻してください",
+                            Toast.LENGTH_LONG).show();
+                }
+            }
+            updateAccessibilityStatus();
+        });
         layout.addView(autoSwitch);
         Switch ownSwitch = new Switch(this);
         ownSwitch.setText("自分の文章も読む（既定オフ: 返信だけ読む）");
@@ -251,6 +307,7 @@ public class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        StatusWidgetProvider.refresh(this);
         if (diag != null) updateDiag();
         if (accessibilityStatus != null) updateAccessibilityStatus();
         if (autoDiag != null) updateAutoDiag();
@@ -259,15 +316,77 @@ public class MainActivity extends Activity {
         if (seenCount != null) updateSeenCount();
     }
 
-    /** 常駐読み上げ（ユーザー補助サービス）が有効かどうかを表示する。 */
+    private void openAccessibilitySettings() {
+        try {
+            startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS));
+        } catch (Exception e) {
+            Toast.makeText(this, "設定を開けませんでした: " + e, Toast.LENGTH_LONG).show();
+        }
+    }
+
+    /** Android 13以降の通知許可を求める（許可済み・不要なら何もしない）。 */
+    private void requestNotificationPermission() {
+        if (Build.VERSION.SDK_INT >= 33
+                && !SelectionReadService.canPostNotifications(this)) {
+            requestPermissions(
+                    new String[]{Manifest.permission.POST_NOTIFICATIONS}, 5401);
+        }
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode,
+            String[] permissions, int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (accessibilityStatus != null) updateAccessibilityStatus();
+    }
+
+    /**
+     * 常駐読み上げ（ユーザー補助サービス）の状態を表示する。
+     * 無効なときは最上部の警告バナーと設定ボタンを目立たせる
+     * （アプリ更新でオフにされた場合にすぐ気づいて戻せるように）。
+     */
     private void updateAccessibilityStatus() {
-        String enabled = Settings.Secure.getString(
-                getContentResolver(), Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES);
-        String component = getPackageName() + "/" + SelectionReadService.class.getName();
-        String shortComponent = getPackageName() + "/.SelectionReadService";
-        boolean on = enabled != null
-                && (enabled.contains(component) || enabled.contains(shortComponent));
+        boolean on = SelectionReadService.isServiceEnabled(this);
         accessibilityStatus.setText("状態: " + (on ? "有効" : "無効"));
+        if (serviceBanner == null) return;
+        android.content.SharedPreferences prefs = getSharedPreferences(
+                SelectionReadService.AUTO_PREFS, MODE_PRIVATE);
+        boolean autoOn = prefs.getBoolean(SelectionReadService.AUTO_KEY, false);
+        long connectedAt = prefs.getLong(
+                SelectionReadService.SERVICE_CONNECTED_AT_KEY, 0);
+        long disconnectedAt = prefs.getLong(
+                SelectionReadService.SERVICE_DISCONNECTED_AT_KEY, 0);
+        if (on) {
+            SelectionReadService.cancelServiceOffNotification(this);
+            serviceBanner.setBackgroundColor(Color.rgb(220, 245, 220));
+            serviceBannerText.setTextColor(Color.rgb(20, 90, 20));
+            serviceBannerText.setText("常駐読み上げ: 有効");
+            serviceBannerButton.setVisibility(View.GONE);
+            notificationPermissionButton.setVisibility(
+                    autoOn && !SelectionReadService.canPostNotifications(this)
+                            ? View.VISIBLE : View.GONE);
+        } else {
+            serviceBanner.setBackgroundColor(Color.rgb(255, 225, 225));
+            serviceBannerText.setTextColor(Color.rgb(160, 20, 20));
+            StringBuilder text = new StringBuilder("⚠ 常駐読み上げ: オフ");
+            if (autoOn) {
+                text.append("\n自動読み上げはオンですが、ユーザー補助サービスが"
+                        + "オフのため読み上げられません。アプリの更新で"
+                        + "オフにされた可能性があります。");
+            }
+            if (disconnectedAt > 0 && disconnectedAt >= connectedAt) {
+                text.append("\n前回切断: ").append(new java.text.SimpleDateFormat(
+                        "yyyy-MM-dd HH:mm", java.util.Locale.JAPAN)
+                        .format(new java.util.Date(disconnectedAt)));
+            }
+            text.append("\n下のボタン → インストール済みアプリ →"
+                    + "「読み上げボイボ君（常駐読み上げ）」をオンに戻してください。");
+            serviceBannerText.setText(text.toString());
+            serviceBannerButton.setVisibility(View.VISIBLE);
+            notificationPermissionButton.setVisibility(
+                    !SelectionReadService.canPostNotifications(this)
+                            ? View.VISIBLE : View.GONE);
+        }
     }
 
     /** 永続化された既読ハッシュの件数を表示する。 */

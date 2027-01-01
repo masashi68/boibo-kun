@@ -76,6 +76,16 @@ class TextPlayer {
         releaseTrack();
     }
 
+    /**
+     * 再生中フラグが張り付いたときの強制解除（ウォッチドッグ用）。
+     * 合成待ち等で playAll が戻らなくても、次の再生を開始できるようにする。
+     */
+    void forceReset() {
+        stopRequested = true;
+        playing = false;
+        releaseTrack();
+    }
+
     void shutdown() {
         stop();
         synthExecutor.shutdownNow();
@@ -110,7 +120,8 @@ class TextPlayer {
             // 先読み: 次文の合成を別スレッドで進めながら現在文を再生する
             for (int i = 0; i < sentences.size() && !stopRequested; i++) {
                 listener.onProgress(i, sentences.size());
-                byte[] pcm = next.get();
+                // 合成が固まっても再生スレッドごと張り付かないよう上限を付ける
+                byte[] pcm = next.get(30, java.util.concurrent.TimeUnit.SECONDS);
                 if (i + 1 < sentences.size() && !stopRequested) {
                     next = submitSynth(engine, sentences.get(i + 1), speechRate, entry);
                 }
@@ -126,9 +137,13 @@ class TextPlayer {
                 }
             }
             if (!stopRequested && track != null) {
-                // 書き込んだ音声が鳴り終わるまで待つ
+                // 書き込んだ音声が鳴り終わるまで待つ（想定時間+10秒で打ち切り、
+                // 再生ヘッドが進まない異常でも張り付かない）
+                long waitDeadline = System.currentTimeMillis()
+                        + writtenFrames * 1000L / VoicevoxEngine.SAMPLE_RATE + 10000;
                 while (!stopRequested && track != null
-                        && track.getPlaybackHeadPosition() < writtenFrames) {
+                        && track.getPlaybackHeadPosition() < writtenFrames
+                        && System.currentTimeMillis() < waitDeadline) {
                     Thread.sleep(50);
                 }
             }
