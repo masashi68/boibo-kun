@@ -279,6 +279,21 @@ public class ServiceTest {
         event(MUSE);
     }
 
+    /** Museチャット画面。msgs は {本文, own?1:0} の並び。 */
+    static void museChatScreen(String[][] msgs) {
+        AccessibilityNodeInfo root = node(MUSE, "", 0, 0, 1080, 2400);
+        int top = 300;
+        for (String[] m : msgs) {
+            boolean own = "1".equals(m[1]);
+            root.children.add(own
+                    ? node(MUSE, m[0], 450, top, 1040, top + 140)
+                    : node(MUSE, m[0], 40, top, 1000, top + 140));
+            top += 200;
+        }
+        AccessibilityService.root = root;
+        event(MUSE);
+    }
+
     static void event(String pkg) {
         AccessibilityEvent e = new AccessibilityEvent();
         e.type = AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED;
@@ -1353,6 +1368,116 @@ public class ServiceTest {
                 "keyboard later new read: " + spoken());
     }
 
+    // v0.6.16: 短い返事（20字未満）を一度に表示された場合に1回だけ読む。
+    // 語尾で判定しないので口調を選ばない。
+    static void museShortReplyOnce() throws Exception {
+        String[] replies = {"了解", "うん", "いいと思う", "ええで",
+                "終わったぞ", "承知しましたわ", "わかったにゃ",
+                "承知したでござる", "Sure, done", "できたよ〜"};
+        for (String reply : replies) {
+            freshService();
+            museChatScreen(new String[][]{
+                    {"過去の自分の発言です", "1"},
+                    {"過去の返信なのだ。これは既読登録だけされるはずなのだ。", "0"}});
+            settle(2000);
+            check(spoken().isEmpty(), "short-once baseline: " + reply);
+            museChatScreen(new String[][]{
+                    {"過去の自分の発言です", "1"},
+                    {"過去の返信なのだ。これは既読登録だけされるはずなのだ。", "0"},
+                    {"お願いします", "1"},
+                    {reply, "0"}});
+            settle(300);
+            check(spoken().isEmpty(),
+                    "short-once waits 0.8s quiet: " + reply + " " + spoken());
+            settle(2000);
+            check(countSpoken(reply) == 1 && spoken().size() == 1,
+                    "short-once read once: " + reply + " " + spoken());
+            settle(2000);
+            check(countSpoken(reply) == 1,
+                    "short-once not re-read: " + reply + " " + spoken());
+        }
+    }
+
+    // v0.6.16: 短い返事が少しずつ表示される（伸びる）場合も1回だけ読む
+    static void museShortReplyGradual() throws Exception {
+        String[][] cases = {
+                {"了解", "了解です"}, {"うん", "うん、いいよ"},
+                {"いいと", "いいと思う"}, {"ええ", "ええで"},
+                {"終わっ", "終わったぞ"}, {"承知し", "承知しましたわ"},
+                {"わかった", "わかったにゃ"}, {"承知した", "承知したでござる"},
+                {"Sure", "Sure, done"}, {"できた", "できたよ〜"}};
+        for (String[] c : cases) {
+            freshService();
+            museChatScreen(new String[][]{
+                    {"過去の自分の発言です", "1"},
+                    {"過去の返信なのだ。これは既読登録だけされるはずなのだ。", "0"}});
+            settle(2000);
+            museChatScreen(new String[][]{
+                    {"過去の自分の発言です", "1"},
+                    {"過去の返信なのだ。これは既読登録だけされるはずなのだ。", "0"},
+                    {"お願いします", "1"},
+                    {c[0], "0"}});
+            settle(300);
+            museChatScreen(new String[][]{
+                    {"過去の自分の発言です", "1"},
+                    {"過去の返信なのだ。これは既読登録だけされるはずなのだ。", "0"},
+                    {"お願いします", "1"},
+                    {c[1], "0"}});
+            settle(300);
+            check(spoken().isEmpty(),
+                    "short-gradual waits quiet after growth: " + c[1]
+                            + " " + spoken());
+            settle(2000);
+            check(countSpoken(c[1]) == 1 && spoken().size() == 1,
+                    "short-gradual read once: " + c[1] + " " + spoken());
+        }
+    }
+
+    // v0.6.16: 自分の発言の下の作業中表示・ボタン名は読まない
+    static void museShortUiNotRead() throws Exception {
+        String[] labels = {"考え中", "検索しています", "検索中…",
+                "Thinking", "コピー", "再試行"};
+        for (String label : labels) {
+            freshService();
+            museChatScreen(new String[][]{
+                    {"過去の自分の発言です", "1"},
+                    {"過去の返信なのだ。これは既読登録だけされるはずなのだ。", "0"}});
+            settle(2000);
+            museChatScreen(new String[][]{
+                    {"過去の自分の発言です", "1"},
+                    {"過去の返信なのだ。これは既読登録だけされるはずなのだ。", "0"},
+                    {"お願いします", "1"},
+                    {label, "0"}});
+            settle(3000);
+            check(spoken().isEmpty(),
+                    "short-ui not read: " + label + " " + spoken());
+        }
+    }
+
+    // v0.6.16: 英語の長い返事は最初の「. 」で読み始め、全文が
+    // 欠けも重複もなく順番どおり読まれる
+    static void museEnglishLongReply() throws Exception {
+        freshService();
+        museScreen("過去の返信なのだ。これは既読登録だけされるはずなのだ。");
+        settle(2000);
+        String full = "This is the first sentence of the reply. "
+                + "This is the second sentence that follows it. "
+                + "And this is the final part of the answer";
+        for (int len = 4; len <= full.length(); len += 4) {
+            museScreen("過去の返信なのだ。これは既読登録だけされるはずなのだ。",
+                    full.substring(0, len));
+            settle(80);
+        }
+        museScreen("過去の返信なのだ。これは既読登録だけされるはずなのだ。", full);
+        settle(4000);
+        List<String> sp = spoken();
+        check(!sp.isEmpty()
+                        && sp.get(0).equals("This is the first sentence of the reply."),
+                "english starts at first period: " + sp);
+        check(String.join(" ", sp).equals(full),
+                "english full text in order, no dup: " + sp);
+    }
+
     public static void main(String[] args) throws Exception {
         callTest(15000);
         callTest(40000);
@@ -1400,6 +1525,10 @@ public class ServiceTest {
         newWhileBrowsingPast();
         keyboardOpenCloseButtons();
         longGrowing();
+        museShortReplyOnce();
+        museShortReplyGradual();
+        museShortUiNotRead();
+        museEnglishLongReply();
         System.out.println("ALL PASS (service)");
     }
 }

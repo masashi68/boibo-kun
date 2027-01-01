@@ -48,7 +48,7 @@ methods = [extract(n) for n in
             "splitForQueue", "compareOrder", "shouldRequeueFocus",
             "focusRetryDelayMs", "lineSeenKey", "isLineRepeatOccurrence",
             "isLineShortHold", "isLineShortJudgeRead", "museConfirmLength",
-            "museIdleLength",
+            "museIdleLength", "museShortReady", "isMuseLatinEnd",
             "commonPrefixLen", "fuzzyPrefixLen", "lineUiReason",
             "quoteStripCandidate"]]
 consts = "\n".join(re.findall(r"static final int AUTO_\w+ = [0-9_]+;", SRC))
@@ -181,6 +181,36 @@ public class T {
               "idle no-comma reads after 0.3s quiet");
         check(museIdleLength("文末のある返信なのだ。続きは", 5000) == 0,
               "idle sentence end defers to sentence rule");
+
+        // v0.6.16: 短い返事は語尾で判定しない（口調を選ばない）
+        String[] shortReplies = {"了解", "うん", "いいと思う", "ええで",
+            "終わったぞ", "承知しましたわ", "わかったにゃ",
+            "承知したでござる", "Sure, done", "できたよ〜"};
+        for (String r : shortReplies) {
+            check(museShortReady(r, 800, true, true),
+                  "short reply ready after quiet: " + r);
+            check(!museShortReady(r, 799, true, true),
+                  "short reply waits 0.8s quiet: " + r);
+            check(!museShortReady(r, 5000, true, false),
+                  "short non-reply not read: " + r);
+        }
+        String[] shortUi = {"考え中", "検索しています", "検索中…",
+            "Thinking", "Thinking...", "コピー", "再試行", "Copy", "Retry"};
+        for (String r : shortUi) {
+            check(!museShortReady(r, 5000, true, true),
+                  "short ui/status not read: " + r);
+        }
+        // 英文の文末「英字＋. ＋空白」。「...」は文末にしない
+        String en = "This is the first sentence. And this continues";
+        check(museConfirmLength(en, 0, 0)
+                == "This is the first sentence.".length(),
+              "latin sentence end confirms first sentence");
+        check(museIdleLength(en, 5000) == 0,
+              "idle latin end defers to sentence rule");
+        check(!isMuseLatinEnd("Wait... next", 6),
+              "ellipsis is not latin sentence end");
+        check(museConfirmLength("Wait... next part continues here", 0, 0) == 0,
+              "ellipsis does not confirm");
 
         // E: フォーカス失敗の再キュー判定（実経路はサービス実動テスト）
         check(shouldRequeueFocus(true, true), "E requeue decision");
