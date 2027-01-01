@@ -49,6 +49,7 @@ methods = [extract(n) for n in
             "focusRetryDelayMs", "lineSeenKey", "isLineRepeatOccurrence",
             "isLineShortHold", "isLineShortJudgeRead", "museConfirmLength",
             "museIdleLength", "museShortReady", "isMuseLatinEnd",
+            "isMuseLineBreak",
             "commonPrefixLen", "fuzzyPrefixLen", "lineUiReason",
             "quoteStripCandidate"]]
 consts = "\n".join(re.findall(r"static final int AUTO_\w+ = [0-9_]+;", SRC))
@@ -211,6 +212,16 @@ public class T {
               "ellipsis is not latin sentence end");
         check(museConfirmLength("Wait... next part continues here", 0, 0) == 0,
               "ellipsis does not confirm");
+
+        // v0.6.17: 空白に変換された改行だけを区切りとして扱う
+        check(museConfirmLength("- 先読み合成を入れた - 読点で読み始める", 0, 0) == 12,
+              "line break before dash");
+        check(museConfirmLength("1. 設定を開いてみる 2. 読み上げを選ぶ", 0, 0) == 12,
+              "line break before number");
+        for (String n : new String[]{"ここでは Claude Code の設定を説明して",
+                "待ち時間はだいたい 3 分くらいなので", "今回の版は v0.6.15 を入れて"}) {
+            check(museConfirmLength(n, 0, 0) == 0, "space is not line break: " + n);
+        }
 
         // E: フォーカス失敗の再キュー判定（実経路はサービス実動テスト）
         check(shouldRequeueFocus(true, true), "E requeue decision");

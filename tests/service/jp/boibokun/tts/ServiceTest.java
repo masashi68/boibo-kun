@@ -1478,6 +1478,94 @@ public class ServiceTest {
                 "english full text in order, no dup: " + sp);
     }
 
+    /** 入力欄の案内と送信ボタンがあるMuse画面。o=自分、a=返事。 */
+    static void museTalk(String... rows) {
+        AccessibilityNodeInfo root = node(MUSE, "", 0, 0, 1080, 2400);
+        root.children.add(node(MUSE, "Muse", 400, 80, 680, 140));
+        int top = 300;
+        for (String row : rows) {
+            boolean own = row.charAt(0) == 'o';
+            root.children.add(node(MUSE, row.substring(1), own ? 450 : 40, top,
+                    own ? 1040 : 900, top + 140));
+            top += 200;
+        }
+        root.children.add(node(MUSE, "メッセージを入力", 100, 2250, 800, 2330));
+        AccessibilityNodeInfo send = node(MUSE, "送信", 900, 2250, 1000, 2330);
+        send.className = "android.widget.Button";
+        root.children.add(send);
+        AccessibilityService.root = root;
+        event(MUSE);
+    }
+
+    /** rows の最後に返事を少しずつ伸ばして表示し、読んだ文を返す。 */
+    static List<String> museTalkGrow(String full, String... rows) throws Exception {
+        String[] r = Arrays.copyOf(rows, rows.length + 1);
+        for (int len = 3; ; len += 3) {
+            int end = Math.min(full.length(), len);
+            r[rows.length] = "a" + full.substring(0, end);
+            museTalk(r);
+            settle(100);
+            if (end == full.length()) break;
+        }
+        settle(3000);
+        List<String> sp = spoken();
+        AudioTrack.SPOKEN.clear();
+        return sp;
+    }
+
+    static String flat(String s) {
+        return s.replaceAll("\\s", "");
+    }
+
+    // v0.6.17: 短い返事を含む会話。細切れ・読み直し・取りこぼしを見る
+    static void museShortConversation() throws Exception {
+        String past = "a過去の返信なのだ。これは既読登録だけされるはずなのだ。";
+        String ok = "了解なのだ。";
+        String next = "了解なのだ。まず設定を開いて、次に読み上げを選ぶのだ。";
+        freshService();
+        museTalk(past);
+        settle(3000);
+        museTalk(past, "o進めて");
+        settle(2000);
+        check(spoken().isEmpty(), "talk own and input hint not read: " + spoken());
+        List<String> sp = museTalkGrow(ok, past, "o進めて");
+        check(sp.equals(Arrays.asList(ok)), "talk short reply: " + sp);
+        sp = museTalkGrow(ok, past, "o進めて", "a" + ok, "o次もお願い");
+        check(sp.equals(Arrays.asList(ok)), "talk same reply again: " + sp);
+        sp = museTalkGrow(next, past, "o進めて", "a" + ok, "o次もお願い",
+                "a" + ok, "o詳しく");
+        check(String.join("", sp).equals(next), "talk same opening full: " + sp);
+        for (String s : sp) {
+            check(s.length() >= 6, "talk not chopped: " + sp);
+        }
+        museTalk("o次もお願い", "a" + ok, "o詳しく", "a" + next);
+        settle(3000);
+        museTalk("a" + ok, "o詳しく", "a" + next);
+        settle(3000);
+        check(spoken().isEmpty(), "talk scrolled off not re-read: " + spoken());
+        museTalk("aむかしの話なのだ。", "oうん", "aそうなのだ。", "oへえ",
+                "aわかったのだ。", "oはい");
+        settle(3000);
+        check(spoken().isEmpty(), "talk other conversation not read: " + spoken());
+
+        String list = "直したのは三つなのだ。\n- 先読み合成を入れた\n"
+                + "- 読点で読み始める\n- 診断の枠を分けた\n全部通ったのだ。";
+        freshService();
+        museTalk(past);
+        settle(3000);
+        sp = museTalkGrow(list, past, "o何を直した？");
+        check(flat(String.join("", sp)).equals(flat(list)), "talk list full: " + sp);
+        check(sp.size() >= 4, "talk list split by line: " + sp);
+
+        String casual = "了解。設定を変えるなら、まず画面を開いて右上を押してね。次に保存してね。";
+        freshService();
+        museTalk(past);
+        settle(3000);
+        sp = museTalkGrow(casual, past, "o変えたい");
+        check(String.join("", sp).equals(casual), "talk casual full: " + sp);
+        check(sp.size() <= 5, "talk casual not chopped: " + sp);
+    }
+
     public static void main(String[] args) throws Exception {
         callTest(15000);
         callTest(40000);
@@ -1529,6 +1617,7 @@ public class ServiceTest {
         museShortReplyGradual();
         museShortUiNotRead();
         museEnglishLongReply();
+        museShortConversation();
         System.out.println("ALL PASS (service)");
     }
 }

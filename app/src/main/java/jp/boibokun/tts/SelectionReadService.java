@@ -355,6 +355,7 @@ public class SelectionReadService extends AccessibilityService {
     }
     // 安定確認を通過したブロック（表示順ソート用の位置・初出付き）
     private static final class ReadyBlock {
+        String museCtx = "";
         String text;
         int top = Integer.MAX_VALUE;
         long firstSeenMs;
@@ -524,15 +525,12 @@ public class SelectionReadService extends AccessibilityService {
     }
 
     private final LinkedHashMap<String, PendingBlock> pendingBlocks = new LinkedHashMap<>();
-    /** Museの短い文の観察記録（キー→初出・最後に伸びた時刻）。 */
-    private static final class ShortTrack {
-        String text; String ctx; long first; long since; boolean grew;
-    }
-    private final LinkedHashMap<String, ShortTrack> museShortTracks =
-            new LinkedHashMap<>();
     // 候補ブロックとその画面上の位置・送信者ヒント（自分の発言の除外判定用）
     private static final class BlockInfo {
         String text;
+        boolean museShort;     // Museの20字未満
+        String museCtx = "";   // 直上の文（同じ短文の別発言を見分ける）
+        boolean museAfterOwn;  // 直上が自分の発言か
         Rect bounds;      // 画面座標。取得できなければ null
         // 祖先ノードの bounds（近い順、最大8段）。テキスト自体は全幅でも
         // 親バブルが右寄せなら自分の発言と判定するために保持する。
@@ -557,11 +555,6 @@ public class SelectionReadService extends AccessibilityService {
         // 「戻る」ボタン等の説明文だけのノードをトーク名と取り違えないため。
         boolean fromContentDescription;
         String plainText = ""; // getText() の文字列（トーク名判定用）
-        // Museの20字未満ブロック（短い返事の候補）。語尾では判定せず、
-        // 表示中に伸びた／自分の発言のすぐ下に出たものだけ返事とみなす。
-        boolean museShort;
-        String museCtx = "";   // 直上の文（同じ短文の別発言を見分ける）
-        boolean museAfterOwn;  // 直上が自分の発言か
     }
 
     private static String hashTextOf(BlockInfo info) {
@@ -585,8 +578,14 @@ public class SelectionReadService extends AccessibilityService {
         long firstSeenMs;
         long batch;
         int nextIndex = 1;
+        String ctx = ""; // 20字未満の本文は、直上の文も同じときだけ続きとみなす
     }
     private final ArrayDeque<ReadChain> recentReadTexts = new ArrayDeque<>();
+    /** Museの短い文の観察記録（ハッシュ→初出・最後に伸びた時刻）。 */
+    private static final class ShortTrack { String text; String ctx; long first; long since; boolean grew; }
+    private final LinkedHashMap<String, ShortTrack> museShortTracks = new LinkedHashMap<>();
+    private java.util.HashMap<String, Integer> musePrevShortCount = new java.util.HashMap<>();
+    private long lastMuseScanAtMs = 0;
     private long chainCounter = 0;
     // LINE短文の再送判定用: 本文ハッシュ→最後に画面で見た時刻
     private final LinkedHashMap<String, Long> linePlainVisibleAtMs =
@@ -1542,17 +1541,19 @@ public class SelectionReadService extends AccessibilityService {
                 }
             }
             List<BlockInfo> kept = dropContained(blocks, isLine);
+            java.util.HashMap<String, Integer> museShortCount = new java.util.HashMap<>();
             if (!isLine) {
-                // 短い返事の判定用に、直上の文と「直上が自分の発言か」を
-                // 表示順（上→下）に付ける。自分の発言のすぐ下に出た
-                // 短文は、語尾によらず返事とみなす材料にする。
                 String above = "";
                 boolean aboveOwn = false;
                 for (BlockInfo b : kept) {
                     b.museCtx = above;
                     b.museAfterOwn = aboveOwn;
                     aboveOwn = isOwnMessage(b, screenWidth, kind);
-                    above = b.text;
+                    if (b.museShort) {
+                        b.hashText = "短文\n" + b.text + "\n↑" + above;
+                        museShortCount.merge(b.text, 1, Integer::sum);
+                    }
+                    above = b.text.length() > 60 ? b.text.substring(0, 60) : b.text;
                 }
             }
             // 定期スキャンの間引き判定用に候補集合の署名を更新する。
@@ -1863,10 +1864,6 @@ public class SelectionReadService extends AccessibilityService {
                     }
                     String h = hashFor(kind, hashTextOf(block));
                     markSeen(h);
-                    if (!isLine && block.museShort) {
-                        markSeen(hashFor(kind, cleanForReading(block.text)
-                                + "\nctx:" + block.museCtx));
-                    }
                     if (isLine && block.mediaLabel == null) {
                         markSeen(hashFor(kind, lineSeenKey(
                                 cleanLineForReading(block.text),
@@ -1901,6 +1898,26 @@ public class SelectionReadService extends AccessibilityService {
 
             // 新規候補を安定確認待ちに入れ、安定したものだけ確定する
             List<ReadyBlock> ready = new ArrayList<>();
+            boolean museShortBurst = false;
+            java.util.HashMap<String, Integer> musePrevCount = new java.util.HashMap<>();
+            if (!isLine) {
+                if (now - lastMuseScanAtMs <= 3000) musePrevCount = musePrevShortCount;
+                musePrevShortCount = museShortCount;
+                lastMuseScanAtMs = now;
+                int fresh = 0;
+                java.util.HashSet<String> visible = new java.util.HashSet<>();
+                for (BlockInfo b : kept) {
+                    if (!b.museShort) continue;
+                    String h = hashFor(kind, hashTextOf(b));
+                    visible.add(h);
+                    if (!seenHashes.contains(h) && !museShortTracks.containsKey(h)
+                            && !isOwnMessage(b, screenWidth, kind)) fresh++;
+                }
+                // 一度に3件以上出たら、別の会話を開いた過去分とみなす
+                museShortBurst = fresh >= 3;
+                museShortTracks.entrySet().removeIf(e -> !visible.contains(e.getKey())
+                        && now - e.getValue().since > 3000);
+            }
             int unstable = 0;
             int ownExcluded = 0;
             int pastExcluded = 0;
@@ -1919,9 +1936,7 @@ public class SelectionReadService extends AccessibilityService {
                 // 別発言を読めるように）。長文・メディアは従来どおり。
                 String hash = isLine && !isMedia
                         ? hashFor(kind, lineSeenKey(block, lineContext.get(info)))
-                        : info.museShort
-                                ? hashFor(kind, block + "\nctx:" + info.museCtx)
-                                : plainHash;
+                        : plainHash;
                 // LINE本文の既出記録は包含除去前の子ブロック単位で
                 // 済ませてある（結合ブロックを記録すると引用判定が
                 // 自分自身に当たって効かなくなるため）。
@@ -2106,8 +2121,7 @@ public class SelectionReadService extends AccessibilityService {
                 }
                 // 直近に読んだ本文に包含される（部分再表示）なら既読扱い。
                 // メディアのラベルは短く通常文に含まれやすいので対象外。
-                if (!isMedia && !(isLine && block.length() <= 30)
-                        && !info.museShort
+                if (!isMedia && !info.museShort && !(isLine && block.length() <= 30)
                         && isCoveredByRecentRead(block)) {
                     markSeen(hash);
                     pendingBlocks.remove(hash);
@@ -2134,45 +2148,30 @@ public class SelectionReadService extends AccessibilityService {
                             block);
                     continue;
                 }
-                boolean museShortReadyNow = false;
-                if (!isLine && info.museShort) {
-                    // 短い文は観察だけして、返事とみなせるまで安定確認
-                    // 待ちに入れない（UIの短い文字が順序待ちで下の返信を
-                    // 止めないため）。伸びた形は接頭辞関係で引き継ぐ。
-                    ShortTrack shortTrack = null;
-                    Iterator<Map.Entry<String, ShortTrack>> tit =
-                            museShortTracks.entrySet().iterator();
-                    while (tit.hasNext()) {
-                        ShortTrack t = tit.next().getValue();
-                        if (t.ctx.equals(info.museCtx)
-                                && (block.startsWith(t.text)
-                                        || t.text.startsWith(block))) {
-                            if (shortTrack == null) {
-                                shortTrack = t;
-                            } else {
-                                shortTrack.first = Math.min(
-                                        shortTrack.first, t.first);
-                                shortTrack.grew = true;
-                            }
-                            tit.remove();
-                        }
-                    }
+                ShortTrack shortTrack = null;
+                if (info.museShort) {
+                    shortTrack = museShortTracks.get(hash);
                     if (shortTrack == null) {
+                        // 前から見えていた文（直上の見え方が変わっただけ）か、
+                        // 別の会話を開いたときの過去分は、既読登録だけする
+                        Integer before = musePrevCount.get(info.text);
+                        if (museShortBurst || (before != null
+                                && museShortCount.get(info.text) <= before)) {
+                            markSeen(hash);
+                            continue;
+                        }
                         shortTrack = new ShortTrack();
+                        shortTrack.text = block;
                         shortTrack.ctx = info.museCtx;
                         shortTrack.first = now;
                         shortTrack.since = now;
-                    } else if (!block.equals(shortTrack.text)) {
-                        shortTrack.since = now;
-                        shortTrack.grew = true;
-                    }
-                    shortTrack.text = block;
-                    museShortTracks.put(hash, shortTrack);
-                    while (museShortTracks.size() > 200) {
-                        Iterator<String> kit =
-                                museShortTracks.keySet().iterator();
-                        kit.next();
-                        kit.remove();
+                        for (ShortTrack t : museShortTracks.values()) {
+                            if (block.startsWith(t.text) && t.ctx.equals(info.museCtx)) {
+                                shortTrack.first = Math.min(shortTrack.first, t.first);
+                                shortTrack.grew = true;
+                            }
+                        }
+                        museShortTracks.put(hash, shortTrack);
                     }
                     boolean idle = currentAutoBlock == null
                             && pendingAutoQueue.isEmpty()
@@ -2180,11 +2179,9 @@ public class SelectionReadService extends AccessibilityService {
                     if (!museShortReady(block, now - shortTrack.since, idle,
                             shortTrack.grew || info.museAfterOwn)) {
                         // ボタン名や作業中の表示かもしれないので、安定待ちに
-                        // 入れず観察だけ続ける。確認スキャンで再評価する。
-                        unstable++;
+                        // 入れず（他の項目を待たせない）、既読にもしない
                         continue;
                     }
-                    museShortReadyNow = true;
                 }
                 PendingBlock pb = pendingBlocks.get(hash);
                 if (pb == null) {
@@ -2199,6 +2196,14 @@ public class SelectionReadService extends AccessibilityService {
                         pb.remainderSinceMs = now;
                     } else {
                         inheritPending(pb, block, now);
+                        if (!isLine) {
+                            for (ShortTrack t : museShortTracks.values()) {
+                                if (block.startsWith(t.text) && t.ctx.equals(info.museCtx)) {
+                                    pb.firstSeenMs = Math.min(pb.firstSeenMs, t.first);
+                                }
+                            }
+                            if (shortTrack != null) pb.lastGrowthMs = shortTrack.since;
+                        }
                     }
                     pb.sightings = 0;
                     pendingBlocks.put(hash, pb);
@@ -2211,18 +2216,11 @@ public class SelectionReadService extends AccessibilityService {
                 boolean capped;
                 String confirmText = block;
                 boolean partial = false;
-                if (museShortReadyNow) {
-                    // 返事とみなせた短文は全体を確定する。読んだ後に
-                    // 伸びた場合は差分だけが読まれる（チェーン判定）。
-                    stable = true;
-                    capped = false;
-                    confirmText = block;
-                    partial = false;
-                } else if (!isLine && !isMedia) {
+                if (!isLine && !isMedia) {
                     // Muse: 文末までを先に読み、残りは次の文末まで待つ。
                     // 文の途中で切って読む回数を減らすため、成長中の
                     // 残りは文末・静止・読点の条件を満たすまで確定しない。
-                    int already = alreadyReadPrefixLen(block);
+                    int already = alreadyReadPrefixLen(block, info.museCtx);
                     String remaining = block.substring(already);
                     int confirmLen = museConfirmLength(remaining,
                             now - pb.lastGrowthMs,
@@ -2256,6 +2254,7 @@ public class SelectionReadService extends AccessibilityService {
                 if (stable || capped) {
                     ReadyBlock rb = new ReadyBlock();
                     rb.text = confirmText;
+                    rb.museCtx = info.museCtx;
                     rb.kind = kind;
                     rb.media = isMedia;
                     rb.batch = assignBatch(kind, now);
@@ -2339,7 +2338,7 @@ public class SelectionReadService extends AccessibilityService {
                 // LINEはストリーミング成長しないので差分化しない
                 // （前の短文で始まる新発言を削らないため）。
                 ReadChain chain = KIND_LINE.equals(rb.kind)
-                        ? null : findReadChain(rb.text);
+                        ? null : findReadChain(rb.text, rb.museCtx);
                 String diff = chain == null ? rb.text
                         : rb.text.substring(chain.text.length()).trim();
                 if (!diff.trim().isEmpty()) {
@@ -2378,7 +2377,10 @@ public class SelectionReadService extends AccessibilityService {
                     }
                     toRead.add(d);
                 }
-                if (chain != null) rememberReadText(rb.text, chain);
+                if (chain != null) {
+                    chain.ctx = rb.museCtx;
+                    rememberReadText(rb.text, chain);
+                }
             }
             toRead.sort((a, b) -> compareOrder(
                     a.batch, a.orderTop, a.chainId, a.chainIndex,
@@ -2779,6 +2781,7 @@ public class SelectionReadService extends AccessibilityService {
         for (int i = 0; i < remaining.length(); i++) {
             char c = remaining.charAt(i);
             if ("。！？!?\n".indexOf(c) >= 0
+                    || isMuseLineBreak(remaining, i)
                     || isMuseLatinEnd(remaining, i)) boundary = i + 1;
         }
         if (boundary > 0) {
@@ -2803,54 +2806,60 @@ public class SelectionReadService extends AccessibilityService {
      * 「、」（8文字以上たまった所）でもすぐ読み始め、区切りが
      * 無ければ0.3秒伸びなかった時点で残り全部を読む。
      */
-    static int museIdleLength(String r, long msSinceGrowth) {
-        if (r == null || r.isEmpty()) return 0;
-        for (int i = 0; i < r.length(); i++) {
-            if ("。！？!?".indexOf(r.charAt(i)) >= 0
-                    || isMuseLatinEnd(r, i)) return 0; // 文末規則に任せる
-        }
-        int k = r.lastIndexOf('、');
-        if (k + 1 >= 8) return k + 1;
-        return msSinceGrowth >= 300 ? r.length() : 0;
-    }
-
     /**
      * Museの20字未満の文を読んでよいか。文末があるか、読点まで8字以上
      * たまったか、0.8秒伸びずに返事とみなせる（表示中に伸びた、または
      * 自分の発言のすぐ下に出た）ときだけ読む。語尾では判定しないので、
      * 口調を選ばない。作業中の表示やボタン名は読まない。
      */
-    static boolean museShortReady(String s, long quietMs, boolean idle,
-                                  boolean reply) {
+    static boolean museShortReady(String s, long quietMs, boolean idle, boolean reply) {
         String t = s.trim();
         String l = t.toLowerCase(Locale.ROOT);
-        if (t.endsWith("…") || t.endsWith("...") || t.endsWith("中")
-                || t.endsWith("中です")
+        if (t.endsWith("…") || t.endsWith("...") || t.endsWith("中") || t.endsWith("中です")
                 || t.endsWith("ています") || t.endsWith("でいます")
-                || l.matches("(thinking|searching|loading|working|reading"
-                        + "|writing|generating|analyzing)\\b.*")) {
+                || l.matches("(thinking|searching|loading|working|reading|writing|generating|analyzing)\\b.*")) {
             return false;
         }
         if (museConfirmLength(s, 0, 0) > 0) return true;
         if (idle && s.lastIndexOf('、') + 1 >= 8) return true;
         if (!reply || quietMs < 800) return false;
-        return !l.matches("コピー|編集|共有|再生成|再試行|再送信|送信"
-                + "|送信済み|配信済み|既読|もっと見る"
-                + "|copy|edit|share|retry|sent|delivered|read");
+        return !l.matches("コピー|編集|共有|再生成|再試行|再送信|送信|送信済み|配信済み|既読|もっと見る|copy|edit|share|retry|sent|delivered|read");
     }
 
     /** 英文の文末（4字以上たまった後の「英字＋. ＋空白」）か。 */
     static boolean isMuseLatinEnd(String s, int i) {
         return i >= 4 && s.charAt(i) == '.' && i + 1 < s.length()
                 && s.charAt(i + 1) == ' ' && s.charAt(i - 1) < 128
-                && Character.isLetter(s.charAt(i - 1))
-                && s.charAt(i - 2) != '.';
+                && Character.isLetter(s.charAt(i - 1)) && s.charAt(i - 2) != '.';
+    }
+
+    static boolean isMuseLineBreak(String s, int i) {
+        if (i < 8 || i + 1 >= s.length() || s.charAt(i) != ' ') return false;
+        char p = s.charAt(i - 1);
+        if (!isJapaneseChar(p) && "ー」』）)】…：:".indexOf(p) < 0) return false;
+        char n = s.charAt(i + 1);
+        if (isJapaneseChar(n) || "-・•●○■□◆▶*#「『【（(".indexOf(n) >= 0) return true;
+        int j = i + 1;
+        while (j < s.length() && s.charAt(j) >= '0' && s.charAt(j) <= '9') j++;
+        return j > i + 1 && j < s.length() && ".)．）".indexOf(s.charAt(j)) >= 0;
+    }
+
+    static int museIdleLength(String r, long msSinceGrowth) {
+        if (r == null || r.isEmpty()) return 0;
+        for (int i = 0; i < r.length(); i++) {
+            if ("。！？!?".indexOf(r.charAt(i)) >= 0
+                    || isMuseLineBreak(r, i) || isMuseLatinEnd(r, i)) return 0; // 文末規則に任せる
+        }
+        int k = r.lastIndexOf('、');
+        if (k + 1 >= 8) return k + 1;
+        return msSinceGrowth >= 300 ? r.length() : 0;
     }
 
     /** 直近に読んだ本文のうち、このブロックの接頭辞になっている長さ。 */
-    private int alreadyReadPrefixLen(String block) {
+    private int alreadyReadPrefixLen(String block, String ctx) {
         int best = 0;
         for (ReadChain read : recentReadTexts) {
+            if (read.text.length() < AUTO_MIN_CHARS && !read.ctx.equals(ctx)) continue;
             if (block.startsWith(read.text)) {
                 best = Math.max(best, read.text.length());
             }
@@ -2931,9 +2940,10 @@ public class SelectionReadService extends AccessibilityService {
      * 接頭辞関係がなければブロック全体を返す。
      */
     /** 直近に読んだ本文が接頭辞なら、そのチェーンを返す（続き判定）。 */
-    private ReadChain findReadChain(String block) {
+    private ReadChain findReadChain(String block, String ctx) {
         ReadChain best = null;
         for (ReadChain read : recentReadTexts) {
+            if (read.text.length() < AUTO_MIN_CHARS && !read.ctx.equals(ctx)) continue;
             if (block.startsWith(read.text) && block.length() > read.text.length()
                     && (best == null || read.text.length() > best.text.length())) {
                 best = read;
@@ -3342,19 +3352,9 @@ public class SelectionReadService extends AccessibilityService {
                 if (prev == null || leftOf(info) < leftOf(prev)) {
                     out.put(info.hashText, info);
                 }
-            } else if ((best.length() >= minChars
-                            && hasEnoughLetters(best, minChars))
-                    || (!isLine && best.length() >= 2
-                            && best.length() < AUTO_MIN_CHARS
-                            && hasEnoughLetters(best, 2)
-                            && !nodeClass.endsWith("Button"))) {
-                // Museの20字未満も短い返事の候補として集める（下限2字。
-                // 「了解」「うん」を読むため）。ボタン名は集めない。
-                // 返事かどうかは表示中の伸び・直上が自分の発言かで
-                // 後段（museShortReady）で判定する。
+            } else if (best.length() >= minChars && hasEnoughLetters(best, minChars)) {
                 BlockInfo info = new BlockInfo();
                 info.text = best;
-                info.museShort = !isLine && best.length() < AUTO_MIN_CHARS;
                 // getText() に文字が無く説明文だけのノード（「戻る」ボタン等）は
                 // 由来を記録する。getText() があるノードは、説明文の方が長くて
                 // text にそちらを採用していてもトーク名候補になり得る
@@ -3402,6 +3402,18 @@ public class SelectionReadService extends AccessibilityService {
                 if (prev == null || leftOf(info) < leftOf(prev)) {
                     out.put(key, info);
                 }
+            } else if (!isLine && text.length() >= 2
+                    && text.length() < AUTO_MIN_CHARS
+                    && hasEnoughLetters(text, 2)
+                    && !nodeClass.endsWith("Button")) {
+                BlockInfo info = new BlockInfo();
+                info.text = text;
+                info.plainText = text;
+                info.museShort = true;
+                info.bounds = nodeBounds.width() > 0 ? nodeBounds : null;
+                info.ancestorBounds = new ArrayList<>(ancestorBounds);
+                info.hint = ancestorHint;
+                out.put(text + "\n@" + nodeBounds.top + "," + nodeBounds.left, info);
             } else if (!buttonDescOnly && !desc.isEmpty()
                     && desc.length() < Math.max(minChars, 20)) {
                 // 短い contentDescription は送信者ヒントの可能性があるので
@@ -4482,9 +4494,6 @@ public class SelectionReadService extends AccessibilityService {
                                 || boundsOverlap(k.bounds, block.bounds)
                                 || (k.bounds == null && block.bounds == null
                                         && k.text.equals(block.text)))) {
-                    // Museの短文は、別の発言の本文に含まれているだけでは
-                    // 落とさない（「了解」が前の文に含まれていても返事）。
-                    // 親子重複は枠の重なりで落とす。
                     contained = true;
                     break;
                 }
