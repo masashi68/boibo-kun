@@ -1566,6 +1566,74 @@ public class ServiceTest {
         check(sp.size() <= 5, "talk casual not chopped: " + sp);
     }
 
+    /** 送信直後の画面。自分の発言が上に寄り、入力欄に案内文が戻る。 */
+    static void museSent(boolean hint, boolean editable, String... rows) {
+        museTalk(rows);
+        AccessibilityNodeInfo root = AccessibilityService.root;
+        root.children.remove(root.children.size() - 2);
+        AccessibilityNodeInfo input = node(MUSE, "", 100, 2230, 900, 2330);
+        input.editable = editable;
+        if (hint) {
+            input.children.add(node(MUSE, editable ? "Museに聞く" : "メッセージ",
+                    140, 2250, 420, 2310));
+        }
+        root.children.add(input);
+        event(MUSE);
+    }
+
+    static void museScroll(int from) {
+        AccessibilityEvent e = new AccessibilityEvent();
+        e.type = AccessibilityEvent.TYPE_VIEW_SCROLLED;
+        e.pkg = MUSE;
+        if (from >= 0) {
+            e.fromIndex = from;
+            e.toIndex = from + 3;
+            e.itemCount = 20;
+        }
+        service.onAccessibilityEvent(e);
+    }
+
+    // v0.6.19: 入力欄の案内文を返事と取り違えて読まない。送信のスクロール
+    // 直後に画面上部へまとめて出た返事を、過去分として捨てない
+    static void museReplyRightAfterSend() throws Exception {
+        String past = "a過去の返信なのだ。これは既読登録だけされるはずなのだ。";
+        String own = "o長めの文章を送って";
+        String reply = "これは長めの返事のテストなのだ。最後まで読めたら成功なのだ。";
+        for (boolean editable : new boolean[]{false, true}) {
+            for (int direction = 0; direction < 2; direction++) {
+                for (String body : new String[]{reply, "はい"}) {
+                    String name = editable + "/" + direction + "/" + body.length();
+                    freshService();
+                    museSent(true, editable, past);
+                    settle(2000);
+                    museSent(false, editable, past);
+                    museScroll(direction == 0 ? -1 : 5);
+                    settle(1000);
+                    museSent(true, editable, own);
+                    museScroll(direction == 0 ? -1 : 4);
+                    settle(1200);
+                    check(spoken().isEmpty(),
+                            "input hint not read " + name + ": " + spoken());
+                    museSent(true, editable, own, "a" + body);
+                    settle(4000);
+                    check(String.join("", spoken()).equals(body),
+                            "reply right after send is read " + name + ": " + spoken());
+                }
+            }
+        }
+        // 過去へさかのぼって見えた昔の返事は読まず、理由を診断に残す
+        AudioTrack.SPOKEN.clear();
+        museScroll(5);
+        museScroll(3);
+        museSent(true, true, "o昔の自分の発言です", "a昔の長い返事なのだ。これは読んではいけないのだ。",
+                own, "aはい");
+        settle(4000);
+        check(spoken().isEmpty(), "old reply not read: " + spoken());
+        String skip = SharedPreferences.get("auto_diag").getString("muse_skip_log", "");
+        check(skip.contains("過去分(スクロール") && !skip.contains("昔の長い"),
+                "skip reason logged without body: " + skip);
+    }
+
     public static void main(String[] args) throws Exception {
         callTest(15000);
         callTest(40000);
@@ -1618,6 +1686,7 @@ public class ServiceTest {
         museShortUiNotRead();
         museEnglishLongReply();
         museShortConversation();
+        museReplyRightAfterSend();
         System.out.println("ALL PASS (service)");
     }
 }

@@ -115,6 +115,9 @@ public class SelectionReadService extends AccessibilityService {
     // パッケージ等で埋まっても、初出からの時間と遅れの内訳・文字数を
     // 実機で確認できるようにする。本文は残さない。
     static final String DIAG_PLAY_LOG_KEY = "play_log";
+    /** Museで読まなかった理由の直近分（本文は残さない）。通常の診断は
+     * 他アプリの記録で流れるので、読み漏れの原因を後から追えるよう分ける。 */
+    static final String DIAG_SKIP_LOG_KEY = "muse_skip_log";
     // アプリ更新でユーザー補助がオフにされた場合の検知・案内用。
     // アプリ自身では再有効化できないため、通知とメイン画面警告で
     // 1タップで設定へ戻れるようにする。
@@ -196,6 +199,7 @@ public class SelectionReadService extends AccessibilityService {
     private static final int DIAG_MAX_LINES = 12;
     private static final int DIAG_TALK_MAX_LINES = 5;
     private static final int DIAG_PLAY_MAX_LINES = 5;
+    private static final int DIAG_SKIP_MAX_LINES = 6;
     // LINEトーク表示直後の既読登録は、段階表示が落ち着くまで続ける。
     // 未知ブロックが出なくなって2秒、最長6秒。開いて約2秒以内に
     // 届いた新着は過去分と区別できないため読まない（説明書に明記）。
@@ -531,6 +535,7 @@ public class SelectionReadService extends AccessibilityService {
         boolean museShort;     // Museの20字未満
         String museCtx = "";   // 直上の文（同じ短文の別発言を見分ける）
         boolean museAfterOwn;  // 直上が自分の発言か
+        boolean museAnswer;    // 送信を見届けた自分の発言より下か
         Rect bounds;      // 画面座標。取得できなければ null
         // 祖先ノードの bounds（近い順、最大8段）。テキスト自体は全幅でも
         // 親バブルが右寄せなら自分の発言と判定するために保持する。
@@ -586,6 +591,13 @@ public class SelectionReadService extends AccessibilityService {
     private final LinkedHashMap<String, ShortTrack> museShortTracks = new LinkedHashMap<>();
     private java.util.HashMap<String, Integer> musePrevShortCount = new java.util.HashMap<>();
     private long lastMuseScanAtMs = 0;
+    // 送信を見届けた（返事がまだ無い状態で見えた）自分の発言。これより
+    // 下に出るものは新しい返事で、スクロール直後でも過去分ではない。
+    private String museSentText;
+    private String museSentAnswer = ""; // 前回、そのすぐ下にあった返事
+    private java.util.HashSet<String> museVisibleTexts = new java.util.HashSet<>();
+    private long museSentSeenAtMs = 0;
+    private static final long MUSE_SENT_KEEP_MS = 30 * 60_000;
     private long chainCounter = 0;
     // LINE短文の再送判定用: 本文ハッシュ→最後に画面で見た時刻
     private final LinkedHashMap<String, Long> linePlainVisibleAtMs =
@@ -1163,6 +1175,20 @@ public class SelectionReadService extends AccessibilityService {
         Log.i(TAG, "auto-diag-play " + line);
     }
 
+    /** Museで読まなかった理由を別枠（直近6行）に、理由と文字数だけ残す。 */
+    private void appendSkipDiag(String reason, String block) {
+        String line = new java.text.SimpleDateFormat("HH:mm:ss", Locale.US)
+                .format(new java.util.Date()) + " " + reason + " " + block.length() + "字";
+        android.content.SharedPreferences prefs =
+                getSharedPreferences(DIAG_PREFS, MODE_PRIVATE);
+        String[] lines = prefs.getString(DIAG_SKIP_LOG_KEY, "").split("\n");
+        StringBuilder log = new StringBuilder(line);
+        for (int i = 0; i < lines.length && i < DIAG_SKIP_MAX_LINES - 1; i++) {
+            if (!lines[i].isEmpty()) log.append('\n').append(lines[i]);
+        }
+        prefs.edit().putString(DIAG_SKIP_LOG_KEY, log.toString()).apply();
+    }
+
     /** 頻発する「対象外／スイッチオフ」はアプリごとに60秒に1回だけ記録。 */
     private void diagSkip(String pkg, String eventKind, String result) {
         long now = nowMs();
@@ -1540,6 +1566,7 @@ public class SelectionReadService extends AccessibilityService {
                     }
                 }
             }
+            if (!isLine) filterMuseInputHint(blocks, pkg, periodic, screenHeight);
             List<BlockInfo> kept = dropContained(blocks, isLine);
             java.util.HashMap<String, Integer> museShortCount = new java.util.HashMap<>();
             if (!isLine) {
@@ -1555,6 +1582,7 @@ public class SelectionReadService extends AccessibilityService {
                     }
                     above = b.text.length() > 60 ? b.text.substring(0, 60) : b.text;
                 }
+                markMuseAnswers(kept, screenWidth, nowMs());
             }
             // 定期スキャンの間引き判定用に候補集合の署名を更新する。
             // イベントスキャンでも更新し、間引きが新規出現を見逃さない
@@ -2104,6 +2132,7 @@ public class SelectionReadService extends AccessibilityService {
                         : isLine ? lineUiReason(block) : null;
                 if (cardReason == null && !isMedia) cardReason = cardUiReason(block);
                 if (cardReason != null) {
+                    if (!isLine) appendSkipDiag("カード文言(" + cardReason + ")", block);
                     markSeen(hash);
                     pendingBlocks.remove(hash);
                     diag(pkg, periodic ? "periodic" : "scan",
@@ -2115,6 +2144,9 @@ public class SelectionReadService extends AccessibilityService {
                     markSeen(hash);
                     pendingBlocks.remove(hash);
                     ownExcluded++;
+                    if (!isLine) {
+                        appendSkipDiag("自分の発言 " + boundsLabel(info, screenWidth), block);
+                    }
                     diag(pkg, periodic ? "periodic" : "scan",
                             "自分の発言として除外 " + boundsLabel(info, screenWidth), block);
                     continue;
@@ -2123,6 +2155,7 @@ public class SelectionReadService extends AccessibilityService {
                 // メディアのラベルは短く通常文に含まれやすいので対象外。
                 if (!isMedia && !info.museShort && !(isLine && block.length() <= 30)
                         && isCoveredByRecentRead(block)) {
+                    if (!isLine) appendSkipDiag("読んだ文に含まれる", block);
                     markSeen(hash);
                     pendingBlocks.remove(hash);
                     continue;
@@ -2134,7 +2167,13 @@ public class SelectionReadService extends AccessibilityService {
                 // （isScrollRevealedPast 内で判定）。
                 if (!pendingBlocks.containsKey(hash)
                         && (isMedia || !hasPendingPrefix(block))
+                        && !info.museAnswer
                         && isScrollRevealedPast(info, screenHeight, now)) {
+                    if (!isLine) {
+                        appendSkipDiag("過去分(スクロール" + (now - lastScrollAtMs)
+                                + "ms前 方向" + lastScrollDirection + " "
+                                + boundsYLabel(info, screenHeight) + ")", block);
+                    }
                     markSeen(hash);
                     pastExcludedAtMs.put(hash, now);
                     pastExcluded++;
@@ -3303,6 +3342,11 @@ public class SelectionReadService extends AccessibilityService {
         String childViewIds = viewId.isEmpty() ? ancestorViewIds
                 : ancestorViewIds.isEmpty() ? viewId
                 : ancestorViewIds + " " + viewId;
+        if (!isLine && node.isVisibleToUser() && node.isEditable()
+                && nodeBounds.width() > 0 && nodeBounds.height() > 0) {
+            // Museは最も下の入力欄を覚える（上の検索欄等と取り違えない）
+            lineInputTop = Math.max(lineInputTop, nodeBounds.top);
+        }
         if (isLine && node.isVisibleToUser() && node.isEditable()
                 && nodeBounds.width() > 0 && nodeBounds.height() > 0) {
             // 入力欄の上端を覚える（複数あれば最も上のもの）。
@@ -3453,6 +3497,76 @@ public class SelectionReadService extends AccessibilityService {
             it.next();
             it.remove();
         }
+    }
+
+    /**
+     * Museの入力欄の案内文（「メッセージ」等）と、入力欄より下の短い
+     * 文字を候補から外す。送信すると入力欄が空になって案内文が戻り、
+     * 自分の発言のすぐ下に出た短い返事と区別できないため。入力欄の
+     * 位置が取れない画面に備え、案内文そのものも文言で外す。
+     */
+    private void filterMuseInputHint(LinkedHashMap<String, BlockInfo> blocks,
+                                     String pkg, boolean periodic, int screenHeight) {
+        boolean known = lineInputTop > screenHeight * 0.3f;
+        Iterator<BlockInfo> it = blocks.values().iterator();
+        while (it.hasNext()) {
+            BlockInfo b = it.next();
+            if (!b.museShort) continue;
+            boolean below = known && b.bounds != null
+                    && (b.bounds.top + b.bounds.bottom) / 2 >= lineInputTop;
+            if (!below && !isMuseInputHint(b.text)) continue;
+            it.remove();
+            if (lineButtonDiagSeen.add("Muse入力欄 " + b.text)) {
+                diag(pkg, periodic ? "periodic" : "scan",
+                        "入力欄の文字として除外", b.text);
+            }
+        }
+    }
+
+    static boolean isMuseInputHint(String s) {
+        return s.trim().toLowerCase(Locale.ROOT).matches(
+                "メッセージ(を(入力|送信|書く|作成))?(してください)?(…|\\.{3})?"
+                        + "|((type|send|write) a )?message(…|\\.{3})?");
+    }
+
+    /**
+     * 送信を見届けた自分の発言より下にあるブロックへ、新しい返事の印を
+     * 付ける。過去の会話をさかのぼったときは、下から順に現れるので、
+     * 自分の発言が「返事がまだ無い状態」で見えることは通常ない。
+     * 前回のスキャンでも見えていたときだけ使う（別アプリへ移って戻った
+     * ときは続きとみなす）。昔の同じ発言と取り違えないよう、すぐ上に前回
+     * 見えていなかった文があるか、前回すぐ下にあった返事が別の文に
+     * 変わっていたら使わない。
+     */
+    private void markMuseAnswers(List<BlockInfo> kept, int screenWidth, long now) {
+        int own = -1;
+        String answer = "";
+        for (int i = 0; i < kept.size(); i++) {
+            BlockInfo b = kept.get(i);
+            if (isOwnMessage(b, screenWidth, KIND_MUSE)) {
+                own = i;
+                answer = "";
+            } else if (!b.museShort && answer.isEmpty()) {
+                answer = b.text;
+            }
+        }
+        String before = museSentText;
+        String beforeAnswer = museSentAnswer;
+        java.util.HashSet<String> visible = museVisibleTexts;
+        museSentText = null;
+        museVisibleTexts = new java.util.HashSet<>();
+        for (BlockInfo b : kept) museVisibleTexts.add(b.text);
+        if (own < 0) return;
+        boolean sent = kept.get(own).text.equals(before)
+                && now - museSentSeenAtMs <= MUSE_SENT_KEEP_MS
+                && (own == 0 || visible.contains(kept.get(own - 1).text))
+                && (answer.startsWith(beforeAnswer) || beforeAnswer.startsWith(answer));
+        if (!sent && !answer.isEmpty()) return;
+        museSentText = kept.get(own).text;
+        museSentAnswer = answer;
+        museSentSeenAtMs = now;
+        if (!sent) return;
+        for (int i = own + 1; i < kept.size(); i++) kept.get(i).museAnswer = true;
     }
 
     /**

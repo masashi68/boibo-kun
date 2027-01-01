@@ -459,6 +459,10 @@ public class MainActivity extends Activity {
                 .append(talkLog.isEmpty() ? "まだ記録がありません" : talkLog);
         text.append("\n\nMuse再生開始（直近5行）\n")
                 .append(playLog.isEmpty() ? "まだ記録がありません" : playLog);
+        String skipLog = prefs.getString(
+                SelectionReadService.DIAG_SKIP_LOG_KEY, "");
+        text.append("\n\nMuseで読まなかった文（直近6行）\n")
+                .append(skipLog.isEmpty() ? "まだ記録がありません" : skipLog);
         autoDiag.setText(text.toString());
     }
 
