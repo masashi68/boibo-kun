@@ -120,18 +120,22 @@ public class T {
         String longText = "これは三十文字を超える長いメッセージなので文脈では変わらないのだ";
         check(lineSeenKey(longText, "A").equals(lineSeenKey(longText, "B")),
               "C long text key ignores context");
-        check(isLineRepeatOccurrence(true, false, 60000, 0.8f, 0, true, false),
+        check(isLineRepeatOccurrence(true, false, 60000, 0.8f, 0, true, false, 1000, 1000),
               "C repeat at bottom after absence");
-        check(!isLineRepeatOccurrence(true, false, 60000, 0.8f, -1, true, false),
+        check(!isLineRepeatOccurrence(true, false, 60000, 0.8f, -1, true, false, 1000, 1000),
               "C upward scroll is not repeat");
-        check(isLineRepeatOccurrence(true, true, 60000, 0.8f, 0, true, false),
+        check(isLineRepeatOccurrence(true, true, 60000, 0.8f, 0, true, false, 1000, 1000),
               "C context-seen repeat while watching continuously");
-        check(!isLineRepeatOccurrence(true, true, 60000, 0.8f, 0, false, false),
+        check(!isLineRepeatOccurrence(true, true, 60000, 0.8f, 0, false, false, 1000, 2000),
               "C context-seen after scan gap (other app) is not repeat");
-        check(!isLineRepeatOccurrence(true, true, 60000, 0.8f, 0, true, true),
+        check(!isLineRepeatOccurrence(true, true, 60000, 0.8f, 0, true, true, 1000, 1000),
               "C context-seen after up-scroll return is not repeat");
-        check(!isLineRepeatOccurrence(true, false, 1000, 0.8f, 0, true, false),
+        check(!isLineRepeatOccurrence(true, false, 1000, 0.8f, 0, true, false, 1000, 1000),
               "C still-visible is not repeat");
+        check(!isLineRepeatOccurrence(true, true, 60000, 0.8f, 0, true, false, 1000, 2000),
+              "C context-seen staged return is not repeat");
+        check(!isLineRepeatOccurrence(true, false, 60000, 0.8f, 0, false, false, 1000, 2000),
+              "C plain-seen staged return is not repeat");
 
         // E: フォーカス失敗の再キュー判定（実経路はサービス実動テスト）
         check(shouldRequeueFocus(true, true), "E requeue decision");

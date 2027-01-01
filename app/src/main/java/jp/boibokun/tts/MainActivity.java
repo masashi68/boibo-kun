@@ -434,13 +434,28 @@ public class MainActivity extends Activity {
                 + "（過去ログを読み直さないための記録。本文は保存されません）");
     }
 
-    /** 自動読み上げの直近判定（パッケージ名・理由・候補先頭30文字）。 */
+    /** 自動読み上げの直近判定（先頭にバージョン、トーク名判定は別枠）。 */
     private void updateAutoDiag() {
-        String log = getSharedPreferences(SelectionReadService.DIAG_PREFS, MODE_PRIVATE)
-                .getString(SelectionReadService.DIAG_LOG_KEY, "");
-        autoDiag.setText(log.isEmpty()
+        android.content.SharedPreferences prefs = getSharedPreferences(
+                SelectionReadService.DIAG_PREFS, MODE_PRIVATE);
+        String log = prefs.getString(SelectionReadService.DIAG_LOG_KEY, "");
+        String talkLog = prefs.getString(
+                SelectionReadService.DIAG_TALK_LOG_KEY, "");
+        String versionName = "";
+        try {
+            versionName = getPackageManager()
+                    .getPackageInfo(getPackageName(), 0).versionName;
+        } catch (Exception ignored) {
+        }
+        StringBuilder text = new StringBuilder("バージョン: ")
+                .append(versionName == null || versionName.isEmpty()
+                        ? "不明" : "v" + versionName);
+        text.append("\n").append(log.isEmpty()
                 ? "まだ記録がありません（常駐読み上げを有効にして他アプリを開くと記録されます）"
                 : log);
+        text.append("\n\nトーク名判定（直近5行）\n")
+                .append(talkLog.isEmpty() ? "まだ記録がありません" : talkLog);
+        autoDiag.setText(text.toString());
     }
 
     /** 直近の合成実績。RTFが 100/速度% を超えると合成が再生に追いつかない。 */

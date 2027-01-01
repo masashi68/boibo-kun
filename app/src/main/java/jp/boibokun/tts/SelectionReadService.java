@@ -108,6 +108,9 @@ public class SelectionReadService extends AccessibilityService {
     // 自動読み上げ診断（直近数件をメイン画面に表示。候補テキストは先頭30文字まで）
     static final String DIAG_PREFS = "auto_diag";
     static final String DIAG_LOG_KEY = "log";
+    // トーク名判定だけの別枠（直近5行）。通常診断12行から押し出されても
+    // 実機で確認できるようにする。本文・トーク名自体は残さない。
+    static final String DIAG_TALK_LOG_KEY = "talk_log";
     // アプリ更新でユーザー補助がオフにされた場合の検知・案内用。
     // アプリ自身では再有効化できないため、通知とメイン画面警告で
     // 1タップで設定へ戻れるようにする。
@@ -187,8 +190,14 @@ public class SelectionReadService extends AccessibilityService {
                 .apply();
     }
     private static final int DIAG_MAX_LINES = 12;
-    private static final long AUTO_DEBOUNCE_MS = 150; // 最後の変化から静止を待つ
-    private static final long AUTO_DEBOUNCE_CAP_MS = 600; // 変化が続いてもこれ以上先延ばししない
+    private static final int DIAG_TALK_MAX_LINES = 5;
+    // LINEトーク表示直後の既読登録は、段階表示が落ち着くまで続ける。
+    // 未知ブロックが出なくなって2秒、最長6秒。開いて約2秒以内に
+    // 届いた新着は過去分と区別できないため読まない（説明書に明記）。
+    private static final long LINE_BASELINE_QUIET_MS = 2000;
+    private static final long LINE_BASELINE_MAX_MS = 6000;
+    private static final long AUTO_DEBOUNCE_MS = 50; // 最後の変化から静止を待つ
+    private static final long AUTO_DEBOUNCE_CAP_MS = 250; // 変化が続いてもこれ以上先延ばししない
     private static final int AUTO_MIN_CHARS = 20;      // これ未満のブロックは対象外
     private static final int AUTO_SEEN_MAX = 5000;     // 既読ハッシュ保持上限（永続化）
     // 上方向スクロール直後に初出したブロックを過去ログとみなす時間窓。
@@ -207,19 +216,21 @@ public class SelectionReadService extends AccessibilityService {
     private static final int AUTO_MAX_CHARS = 4000;    // キュー1項目の上限（超過分は分割して積む）
     // 定期再スキャン: 添付カード表示等でウィンドウが再構成され、イベント
     // スキャンが候補なし／既読のみで終わっても取りこぼさないための保険。
-    // 対象アプリ前面時のみ0.5秒間隔。ただし候補集合が変わらない状態が
+    // 対象アプリ前面時のみ0.25秒間隔。ただし候補集合が変わらない状態が
     // 続いたら実質1.5秒間隔に間引いて電池・CPU負荷を抑える
     // （イベントが来たら即座に通常頻度へ戻る）。
-    private static final long AUTO_PERIODIC_MS = 500;
-    // 安定確認: 新規ブロックは同一内容を2回（350ms以上あけて、確認スキャンは
-    // 0.4秒後）確認してから読む。ストリーミング途中の部分テキストを
-    // 既読化・読み上げしないため。文末記号で終わる完成形らしいブロックは
-    // 初出から350ms経っていれば1回確認で確定する（部分読みになっても
-    // 完成形との差分だけ後から読む仕組みがある）。
-    // 成長が続いても初出から6秒で打ち切って最新形を読む（遅延の上限）。
-    private static final long AUTO_CONFIRM_MS = 400;
-    private static final long AUTO_STABLE_MIN_MS = 350;
-    private static final long AUTO_STABLE_CAP_MS = 6000;
+    private static final long AUTO_PERIODIC_MS = 250;
+    // 安定確認: 文末記号で終わる完成形らしいブロックは初出で即確定する。
+    // ストリーミング途中で文の切れ目まで読んでも、続きは完成形との
+    // 差分だけをチェーン順に後から読む（diffFromRecentRead 相当の
+    // findReadChain）ため、二重読みにはならない。
+    // 文末記号で終わらないブロックは同一内容を2回（150ms以上あけて、
+    // 確認スキャンは0.15秒後）確認してから読む。
+    // 成長が続いても初出から2秒で打ち切って最新形を読む（遅延の上限。
+    // 続きは差分で読む）。
+    private static final long AUTO_CONFIRM_MS = 150;
+    private static final long AUTO_STABLE_MIN_MS = 150;
+    private static final long AUTO_STABLE_CAP_MS = 2000;
     private static final long AUTO_PENDING_KEEP_MS = 10000; // 一時的に消えた候補の保持
     private static final int AUTO_QUEUE_MAX = 5;            // 再生中キューの上限
     private static final int AUTO_READ_TEXTS_MAX = 20;      // 接頭辞判定用の直近読み上げ保持
@@ -298,6 +309,13 @@ public class SelectionReadService extends AccessibilityService {
         long chainId;     // 同じブロックの続き（差分）を束ねるID（0=単独）
         int chainIndex;   // チェーン内の断片順（届いた順）
         int orderTop;     // 並び順に使うY（続きは元ブロックのYを引き継ぐ）
+        // 再生開始診断の遅れ内訳用。
+        long orderWaitMs;       // バッチ収集・上の安定確認待ちで待った時間
+        long orderWaitSinceMs;  // 順序待ちに入った時刻（0=待ち中でない）
+        long focusWaitMs;       // 音声フォーカス待ちで待った時間
+        long focusWaitSinceMs;  // フォーカス待ちに入った時刻
+        long playbackWaitMs;    // 前項目の再生等でキューにいた時間（開始時確定）
+        long startAttemptMs;    // 再生開始を試みた時刻
     }
     private final ArrayList<QueuedBlock> pendingAutoQueue = new ArrayList<>();
     private long autoQueueSeq = 0;
@@ -337,8 +355,10 @@ public class SelectionReadService extends AccessibilityService {
     // 時系列）を優先する。
     private static final long AUTO_BATCH_WINDOW_MS = 3000;
     // LINEはキュー投入後この時間だけ開始を待ってバッチを集める
-    // （上の未読が少し遅れて検出されても順序に入れられるように）。
-    private static final long AUTO_LINE_COLLECT_MS = 600;
+    // （上の未読が少し遅れて検出されても順序に入れられるように。
+    // スキャン間隔の短縮に合わせて600ms→300ms。上の未読が安定確認
+    // 待ちの間は順序待ちが別に効く）。
+    private static final long AUTO_LINE_COLLECT_MS = 300;
 
     // バッチ番号の採番状態。直近の確定から窓内に確定したブロックは
     // 同じバッチとしてY座標順に読む（境界で割れないよう状態で持つ）。
@@ -424,14 +444,27 @@ public class SelectionReadService extends AccessibilityService {
      *   上へスクロールして過去分を見てから下へ戻った場合の再表示を
      *   再送と誤認しないため。新着到着時の自動スクロール（下方向）は
      *   除外条件にしない。
+     * - その短文を最後に見たのが、連続してLINEトークを見始めた時刻
+     *   以後である。一覧・別アプリから同じトークへ戻り、段階表示の
+     *   2回目のスキャンで既読短文が現れた場合、1回目のスキャンで
+     *   スキャン連続性だけは回復してしまうため、見始めた時刻より前に
+     *   最後に見た短文は再送にしない。
      */
     static boolean isLineRepeatOccurrence(boolean plainSeen, boolean contextSeen,
                                           long msSinceVisible, float centerY,
                                           int scrollDirection,
                                           boolean scanContinuous,
-                                          boolean upScrollSinceVisible) {
+                                          boolean upScrollSinceVisible,
+                                          long lastVisibleAtMs,
+                                          long continuousSinceMs) {
         if (!plainSeen || msSinceVisible <= 10000
                 || centerY < 0.55f || scrollDirection < 0) {
+            return false;
+        }
+        // 連続して見始める前に最後に見た短文は、文脈が変わって
+        // 見えても再送にしない。復帰時の段階表示で直上の発言が
+        // まだ出ていないと、既読短文の文脈だけが変わって見えるため。
+        if (continuousSinceMs <= 0 || lastVisibleAtMs < continuousSinceMs) {
             return false;
         }
         if (contextSeen && (!scanContinuous || upScrollSinceVisible)) {
@@ -503,8 +536,21 @@ public class SelectionReadService extends AccessibilityService {
     // 新着を既読化したりするため）。
     private boolean lineFirstScanPending = true;
     private long lastLineScanAtMs = 0; // 前回のLINEスキャン時刻（連続性判定用）
+    // 連続してLINEトークを見始めた時刻。スキャンが3秒超途切れた／
+    // 一覧画面を挟んだ／別トークへ移ったら見直す。既読短文の再送
+    // 判定で「最後に見たのが見始めた後か」を確かめるために使う。
+    private long lineContinuousSinceMs = 0;
+    // 直前にトーク一覧画面を見ていたか。一覧の後に開いたトークで
+    // トーク名が取れない場合も、過去分を読み上げないよう既読登録する。
+    private boolean lineAfterListScreen = false;
     private String currentLineTalkTitle;
     private boolean lineTalkBaselinePending = false;
+    // トーク表示直後の既読登録（表示が落ち着くまで続ける）。
+    private boolean lineBaselineSettling = false;
+    private long lineBaselineStartedAtMs = 0;
+    private long lineBaselineLastUnknownAtMs = 0;
+    private int lineBaselineOnlyCount = 0;
+    private boolean lineBaselineDividerSeen = false;
     // トーク名判定の診断用。前回スキャンで判定したトーク名（null=取れず／
     // 一覧画面）と、判定が変わったときに1行だけ残すための保留情報。
     // トーク名自体は診断に残さない（文字数・位置・前回との関係だけ）。
@@ -518,6 +564,9 @@ public class SelectionReadService extends AccessibilityService {
     private String pendingTalkTitleRelation = ""; // 初回／同じ／別
     // 音声フォーカス失敗時の再試行（項目を消さずに待つ）
     private QueuedBlock currentAutoBlock;
+    // 実際に音が鳴り始めた時点で「再生開始」診断を出す対象。
+    // 手動の選択読み上げが割り込んだら消す。
+    private QueuedBlock autoPlaybackDiagBlock;
     private long focusRetryUntilMs = 0;
     private int focusRetryCount = 0;
     private boolean periodicRunning = false;
@@ -567,14 +616,16 @@ public class SelectionReadService extends AccessibilityService {
                     return;
                 }
                 // 対象アプリが前面に見えているときだけ再スキャンする。
-                // 候補集合が3回連続で変わらなければ3回に2回休んで
-                // 実質1.5秒間隔にする（変化イベントで解除）。
+                // 候補集合が6回連続で変わらなければ6回に5回休んで
+                // 実質1.5秒間隔にする（変化イベントで解除。間隔を
+                // 0.25秒に短縮しても、変化なし時の実質間隔は従来どおり
+                // 1.5秒に保って電池・CPU負荷を増やさない）。
                 // 署名は候補ハッシュ集合なので、新規ブロックが現れれば
                 // 必ず署名が変わり、間引き中でも次の実スキャンで検出する。
-                boolean backoff = unchangedPeriodicCount >= 3
+                boolean backoff = unchangedPeriodicCount >= 6
                         && pendingBlocks.isEmpty();
                 if (isTargetForeground()
-                        && (!backoff || (periodicSkipCounter++ % 3 == 0))) {
+                        && (!backoff || (periodicSkipCounter++ % 6 == 0))) {
                     scanMuseWindow(false, true);
                 }
             } catch (Exception e) {
@@ -626,7 +677,26 @@ public class SelectionReadService extends AccessibilityService {
         StatusWidgetProvider.refresh(this);
         windowManager = (WindowManager) getSystemService(WINDOW_SERVICE);
         showIndicator();
-        player = new TextPlayer(this, error -> handler.post(() -> {
+        player = new TextPlayer(this, new TextPlayer.Listener() {
+            @Override
+            public void onPlaybackStarted(long synthMs) {
+                handler.post(() -> {
+                    QueuedBlock block = autoPlaybackDiagBlock;
+                    if (block == null) return;
+                    autoPlaybackDiagBlock = null;
+                    long elapsed = Math.max(0, nowMs() - block.firstSeenMs);
+                    diagForKind(block.kind, lastWindowPackage, "scan",
+                            "再生開始 初出から" + elapsed + "ms 内訳 前項目待ち"
+                                    + block.playbackWaitMs + "ms 合成" + synthMs
+                                    + "ms 順序待ち" + block.orderWaitMs + "ms "
+                                    + block.boundsLabel + " top=" + block.top
+                                    + " 残キュー " + queueOrderLabel(), block.text);
+                });
+            }
+
+            @Override
+            public void onDone(Exception error) {
+                handler.post(() -> {
             autoPlayingSinceMs = 0;
             autoStopRequestedAtMs = 0;
             boolean focusError =
@@ -638,6 +708,10 @@ public class SelectionReadService extends AccessibilityService {
                 // 通話中等でフォーカスを取れなかった／着信で止まった項目は
                 // 消さずにキュー先頭へ戻し、時間を空けて再試行する。
                 QueuedBlock focusWaiting = currentAutoBlock;
+                if (focusWaiting.focusWaitSinceMs == 0) {
+                    focusWaiting.focusWaitSinceMs = nowMs();
+                }
+                autoPlaybackDiagBlock = null;
                 pendingAutoQueue.add(0, focusWaiting);
                 currentAutoBlock = null;
                 focusRetryCount++;
@@ -650,11 +724,13 @@ public class SelectionReadService extends AccessibilityService {
                                 + "回目 " + (delay / 1000) + "秒後 残キュー"
                                 + pendingAutoQueue.size() + "件)",
                         focusWaiting.text);
-                handler.postDelayed(this::tryStartQueuedAutoRead, delay);
+                handler.postDelayed(
+                        SelectionReadService.this::tryStartQueuedAutoRead, delay);
                 updateIndicator();
                 return;
             }
             currentAutoBlock = null;
+            autoPlaybackDiagBlock = null;
             if (error == null) focusRetryCount = 0;
             // 自動読み上げのキューがあれば表示順で続けて読む。割り込みはしない。
             if (isAutoEnabled()) {
@@ -662,8 +738,10 @@ public class SelectionReadService extends AccessibilityService {
             } else {
                 pendingAutoQueue.clear();
             }
-            updateIndicator();
-        }));
+                    updateIndicator();
+                });
+            }
+        });
         // スイッチ／対象パッケージ変更を検知し、その時点の表示を即時に既読登録する
         // （デバウンス待ちの間に来た新規返信まで既読化しないため）
         prefsListener = (prefs, key) -> {
@@ -974,7 +1052,7 @@ public class SelectionReadService extends AccessibilityService {
         handler.postDelayed(autoScanRunnable, delayMs);
     }
 
-    /** 定期再スキャン（0.5秒間隔）を開始する（多重起動防止）。 */
+    /** 定期再スキャン（0.25秒間隔）を開始する（多重起動防止）。 */
     private void ensurePeriodic() {
         if (!isAutoEnabled()) return;
         long now = nowMs();
@@ -1113,6 +1191,7 @@ public class SelectionReadService extends AccessibilityService {
                                 + timeLabel(lastScanAtMs) + ")", head.text);
                 pendingAutoQueue.remove(0);
                 currentAutoBlock = head;
+                finalizeQueuedWaits(head, now);
                 startAutoRead(head.text);
             } else {
                 tryStartQueuedAutoRead();
@@ -1325,6 +1404,9 @@ public class SelectionReadService extends AccessibilityService {
             boolean lineScanContinuous = isLine && lastLineScanAtMs > 0
                     && now - lastLineScanAtMs <= 3000;
             if (isLine) {
+                if (!lineScanContinuous || lineContinuousSinceMs == 0) {
+                    lineContinuousSinceMs = now;
+                }
                 lastLineScanAtMs = now;
                 // トーク一覧画面では新着プレビュー文を読まない
                 // （読むのはトーク画面を開いている間だけ）。一覧で
@@ -1335,6 +1417,13 @@ public class SelectionReadService extends AccessibilityService {
                     // 切らないと、同じトークへ戻ったとき既読の短文が
                     // 再送扱いで読み直される。
                     lastLineScanAtMs = 0;
+                    lineContinuousSinceMs = 0;
+                    lineAfterListScreen = true;
+                    // 一覧画面へ移ったら表示落ち着き待ちの既読登録は
+                    // 打ち切る。同じトークへ戻ったとき、一覧にいた間の
+                    // 新着まで既読登録しないため（段階表示の過去分は
+                    // 下に既読発言がある場合の判定で拾う）。
+                    lineBaselineSettling = false;
                     // 一覧ではトーク名判定は「なし」。同じトークへ戻った
                     // ときに判定変化として診断へ1行残せるよう記録だけ更新する。
                     lastDetectedLineTalkTitle = null;
@@ -1411,9 +1500,11 @@ public class SelectionReadService extends AccessibilityService {
                 // トーク名だけ先に表示されて発言がまだ無い間は、既読
                 // 登録を消費せず待つ（発言が1件以上出てから登録する。
                 // 1件だけのトークの過去分も読まないため）。
-                // トーク名が取れない場合は、初回・スイッチオン直後の
-                // 既読登録だけ行い、切替判定はしない（既読ハッシュで
-                // 過去分の再読を防ぐ。INSTALL_FOR_MUSE.md に明記）。
+                // トーク名が取れない場合でも、一覧画面の後に開いた
+                // トークでは既読登録する（2つ目以降のトークの過去分を
+                // 読まないことを優先し、一覧にいた間の新着は読まない）。
+                // 一覧を挟まない直接の切替で名前が取れない場合は切替
+                // 判定ができず、既読ハッシュ頼みになる（説明書に明記）。
                 boolean hasMessages = hasLineMessages(kept, screenHeight);
                 if (talkTitle != null) {
                     if (currentLineTalkTitle == null) {
@@ -1427,10 +1518,12 @@ public class SelectionReadService extends AccessibilityService {
                         currentLineTalkTitle = talkTitle;
                         lineTalkBaselinePending = true;
                     }
+                    lineAfterListScreen = false;
                 }
                 boolean lineBaselineWanted = lineFirstScanPending
                         || lineTalkBaselinePending
-                        || baselinePendingKinds.contains(KIND_LINE);
+                        || baselinePendingKinds.contains(KIND_LINE)
+                        || (talkTitle == null && lineAfterListScreen);
                 if (lineBaselineWanted && !hasMessages) {
                     if (periodic) {
                         diagPeriodic(pkg, "LINE既読登録待ち(発言表示待ち)",
@@ -1442,14 +1535,64 @@ public class SelectionReadService extends AccessibilityService {
                     return;
                 }
                 if (lineBaselineWanted) {
-                    baselinePendingKinds.add(KIND_LINE);
+                    // 段階表示に備え、既読登録は表示が落ち着くまで
+                    // 続ける（未知ブロックが出なくなって2秒、最長6秒）。
+                    startLineBaselineSettling(now);
+                    baselinePendingKinds.remove(KIND_LINE);
                     lineFirstScanPending = false;
                     lineTalkBaselinePending = false;
-                } else {
+                    lineAfterListScreen = false;
+                } else if (!lineBaselineSettling) {
                     // 既読登録が走らない判定変化（同じトークへ戻った等）も
                     // 1行だけ残す。既読登録が走る場合は件数が確定する
-                    // 下の既読登録処理で残す。
+                    // 表示落ち着き完了時に残す。
                     emitPendingTalkTitleDiag(pkg, 0, lineDividerBottom >= 0);
+                }
+                if (lineBaselineSettling) {
+                    if (lineDividerBottom >= 0) {
+                        lineBaselineDividerSeen = true;
+                    }
+                    boolean settled = now - lineBaselineLastUnknownAtMs
+                                    >= LINE_BASELINE_QUIET_MS
+                            || now - lineBaselineStartedAtMs
+                                    >= LINE_BASELINE_MAX_MS;
+                    if (settled) {
+                        finishLineBaselineSettling(pkg);
+                    } else {
+                        List<BlockInfo> belowDivider = new ArrayList<>();
+                        boolean hasUnknown = false;
+                        for (BlockInfo block : kept) {
+                            if (isUnknownLineBlock(block, lineContext)) {
+                                hasUnknown = true;
+                            }
+                            if (lineDividerBottom >= 0 && block.bounds != null
+                                    && block.bounds.top > lineDividerBottom) {
+                                belowDivider.add(block);
+                            }
+                        }
+                        if (hasUnknown) {
+                            lineBaselineLastUnknownAtMs = now;
+                        }
+                        for (BlockInfo block : kept) {
+                            if (belowDivider.contains(block)) continue;
+                            if (markLineBaselineBlock(block, lineContext, now)) {
+                                lineBaselineOnlyCount++;
+                            }
+                            pendingBlocks.remove(hashFor(kind, hashTextOf(block)));
+                            if (block.mediaLabel == null) {
+                                pendingBlocks.remove(hashFor(kind, lineSeenKey(
+                                        cleanLineForReading(block.text),
+                                        lineContext.get(block))));
+                            }
+                        }
+                        trimSeen();
+                        if (belowDivider.isEmpty()) {
+                            // 落ち着くまでの診断は最後に1行だけ残すため、
+                            // ここでは記録しない。
+                            return;
+                        }
+                        kept = belowDivider;
+                    }
                 }
             }
 
@@ -1550,7 +1693,9 @@ public class SelectionReadService extends AccessibilityService {
                     if (isLineRepeatOccurrence(plainSeen, contextSeen,
                             msSinceVisible, centerYRatio(info, screenHeight),
                             lastScrollDirection, lineScanContinuous,
-                            upScrollSinceVisible)) {
+                            upScrollSinceVisible,
+                            prevVis == null ? 0 : prevVis,
+                            lineContinuousSinceMs)) {
                         // 文脈まで同じで既読済みでも、再送として読み直す
                         if (contextSeen) {
                             seenHashes.remove(hash);
@@ -1566,7 +1711,9 @@ public class SelectionReadService extends AccessibilityService {
                             && !pendingBlocks.containsKey(hash)
                             && countPlainOccurrences(kept, kind, plainHash) <= 1
                             && (msSinceVisible <= 3000
-                                    || lastScrollDirection < 0)) {
+                                    || lastScrollDirection < 0
+                                    || prevVis == null
+                                    || prevVis < lineContinuousSinceMs)) {
                         // 直前まで見えていた同じ発言（文脈の見え方が
                         // 変わっただけ）か、上スクロールで表示した過去分。
                         // ただし安定確認待ちに入っているものは除く:
@@ -1613,6 +1760,28 @@ public class SelectionReadService extends AccessibilityService {
                         pendingBlocks.remove(hash);
                         continue;
                     }
+                }
+                // 段階表示で後から現れた過去分: 初めて見えたブロックの
+                // 下に既読の発言があれば、過去分として既読登録だけする。
+                // 判定は初見時だけ行い、安定確認待ちに入ったものには
+                // 使わない（新着の直後に自分が返信した場合に、新着が
+                // 自分の返信より上にあるからと消えないため）。
+                // 未読区切りより下には使わない。
+                if (isLine && info.bounds != null
+                        && !(lineDividerBottom >= 0
+                                && info.bounds.top > lineDividerBottom)
+                        && !pendingBlocks.containsKey(hash)
+                        && (isMedia || !hasPendingPrefix(block))
+                        && hasSeenGenuineLineBelow(info, kept, lineContext)) {
+                    markSeen(hash);
+                    markSeen(plainHash);
+                    if (isMedia) mediaSeenAtMs.put(hash, now);
+                    pastExcluded++;
+                    diag(pkg, periodic ? "periodic" : "scan",
+                            "過去分として既読登録(下に既読発言 "
+                                    + boundsYLabel(info, screenHeight) + ")",
+                            block);
+                    continue;
                 }
                 // LINEリプライの引用部分（元メッセージのプレビュー）は
                 // 除外し、返信本文だけ読む。引用だけのブロックは読まない。
@@ -1704,11 +1873,11 @@ public class SelectionReadService extends AccessibilityService {
                 if (info.bounds != null) pb.top = info.bounds.top;
                 boolean stable = pb.sightings >= 2
                         && now - pb.firstSeenMs >= AUTO_STABLE_MIN_MS;
-                // 文末記号で終わる完成形らしいブロックは、初出から
-                // 350ms経っていれば1回確認で確定して開始を速める。
-                // 万一部分読みになっても完成形との差分だけ後から読む。
-                if (!stable && looksComplete(block)
-                        && now - pb.firstSeenMs >= AUTO_STABLE_MIN_MS) {
+                // 文末記号で終わる完成形らしいブロックは初出で即確定
+                // して開始を速める。ストリーミング途中で文の切れ目まで
+                // 読んでも、続きは完成形との差分だけをチェーン順に
+                // 後から読むため二重読みにはならない。
+                if (!stable && looksComplete(block)) {
                     stable = true;
                 }
                 boolean capped = now - pb.firstSeenMs >= AUTO_STABLE_CAP_MS;
@@ -2498,13 +2667,17 @@ public class SelectionReadService extends AccessibilityService {
         // 上書きし、遅れて届いた前の項目のフォーカス失敗が上書き後の
         // 項目をキューへ戻して、前の項目が消えてしまう。
         if (currentAutoBlock != null) return;
-        if (nowMs() < focusRetryUntilMs) return;
         QueuedBlock head = pendingAutoQueue.get(0);
         long now = nowMs();
+        if (now < focusRetryUntilMs) {
+            if (head.focusWaitSinceMs == 0) head.focusWaitSinceMs = now;
+            return;
+        }
         // LINEは投入直後の短時間だけ開始を待って未読バッチを集める。
         // 上の未読が少し遅れて検出されても、Y順ソートで先に読める。
         if (KIND_LINE.equals(head.kind)
                 && now - head.enqueuedMs < AUTO_LINE_COLLECT_MS) {
+            if (head.orderWaitSinceMs == 0) head.orderWaitSinceMs = now;
             scheduleAutoScan(AUTO_CONFIRM_MS);
             return;
         }
@@ -2523,21 +2696,34 @@ public class SelectionReadService extends AccessibilityService {
                     diagForKind(head.kind, lastWindowPackage, "scan",
                             "順序待ち(上のブロック安定確認中)", head.text);
                 }
+                if (head.orderWaitSinceMs == 0) head.orderWaitSinceMs = now;
                 scheduleAutoScan(AUTO_CONFIRM_MS);
                 return;
             }
         }
         pendingAutoQueue.remove(0);
         currentAutoBlock = head;
-        long elapsed = now - head.firstSeenMs;
-        diagForKind(head.kind, lastWindowPackage, "scan",
-                "再生開始 初出から" + elapsed + "ms "
-                + head.boundsLabel + " top=" + head.top
-                + " 残キュー " + queueOrderLabel(), head.text);
+        finalizeQueuedWaits(head, now);
         startAutoRead(head.text);
     }
 
+    /** キュー待ちの内訳（順序待ち・フォーカス待ち・前項目待ち）を確定する。 */
+    private void finalizeQueuedWaits(QueuedBlock head, long now) {
+        if (head.orderWaitSinceMs > 0) {
+            head.orderWaitMs += Math.max(0, now - head.orderWaitSinceMs);
+            head.orderWaitSinceMs = 0;
+        }
+        if (head.focusWaitSinceMs > 0) {
+            head.focusWaitMs += Math.max(0, now - head.focusWaitSinceMs);
+            head.focusWaitSinceMs = 0;
+        }
+        head.startAttemptMs = now;
+        head.playbackWaitMs = Math.max(0, now - head.enqueuedMs
+                - head.orderWaitMs - head.focusWaitMs);
+    }
+
     private void startAutoRead(String text) {
+        autoPlaybackDiagBlock = currentAutoBlock;
         // 再生想定時間: 1文字あたり約300msを速度%で割った値+余裕。
         // これを超えて再生中フラグが張り付いたらウォッチドッグが解除する。
         int speed = Math.max(50, VoicePrefs.speedPercent(this));
@@ -3423,7 +3609,7 @@ public class SelectionReadService extends AccessibilityService {
         lineTalkTitleDetectionSeen = true;
     }
 
-    /** 保留中のトーク名判定変化を診断に1行残す（無ければ何もしない）。 */
+    /** 保留中のトーク名判定変化を別枠診断に1行残す（無ければ何もしない）。 */
     private void emitPendingTalkTitleDiag(String pkg, int baselineOnlyCount,
                                           boolean hasDivider) {
         if (!pendingTalkTitleDiag) return;
@@ -3432,13 +3618,116 @@ public class SelectionReadService extends AccessibilityService {
                 ? pendingTalkTitleTop + String.format(Locale.US, "(%.2f)",
                         pendingTalkTitleTopRatio)
                 : "なし";
-        diag(pkg, "scan", "トーク名判定変化 取れた="
+        String time = new java.text.SimpleDateFormat("HH:mm:ss", Locale.US)
+                .format(new java.util.Date());
+        String line = time + " トーク名判定変化 取れた="
                 + (pendingTalkTitleFound ? "あり" : "なし")
                 + " 文字数=" + pendingTalkTitleChars
                 + " 位置Y=" + y
                 + " 前回=" + pendingTalkTitleRelation
                 + " 既読登録のみ=" + baselineOnlyCount + "件"
-                + " 未読区切り=" + (hasDivider ? "あり" : "なし"), null);
+                + " 未読区切り=" + (hasDivider ? "あり" : "なし");
+        android.content.SharedPreferences prefs =
+                getSharedPreferences(DIAG_PREFS, MODE_PRIVATE);
+        String old = prefs.getString(DIAG_TALK_LOG_KEY, "");
+        String[] lines = old.isEmpty() ? new String[0] : old.split("\n");
+        StringBuilder log = new StringBuilder(line);
+        for (int i = 0; i < lines.length && i < DIAG_TALK_MAX_LINES - 1; i++) {
+            log.append('\n').append(lines[i]);
+        }
+        prefs.edit().putString(DIAG_TALK_LOG_KEY, log.toString()).apply();
+        Log.i(TAG, "auto-diag-talk " + line);
+    }
+
+    /** トーク表示直後の既読登録（表示落ち着き待ち）を開始する。 */
+    private void startLineBaselineSettling(long now) {
+        lineBaselineSettling = true;
+        lineBaselineStartedAtMs = now;
+        lineBaselineLastUnknownAtMs = now;
+        lineBaselineOnlyCount = 0;
+        lineBaselineDividerSeen = false;
+        lineContinuousSinceMs = now;
+    }
+
+    /** 表示落ち着き待ちを終え、診断を最後に1行だけ残す。 */
+    private void finishLineBaselineSettling(String pkg) {
+        if (!lineBaselineSettling) return;
+        lineBaselineSettling = false;
+        emitPendingTalkTitleDiag(pkg, lineBaselineOnlyCount,
+                lineBaselineDividerSeen);
+        diag(pkg, "scan", "既読登録(表示落ち着き) 既読登録のみ"
+                + lineBaselineOnlyCount + "件 未読区切り"
+                + (lineBaselineDividerSeen ? "あり" : "なし"), null);
+    }
+
+    /** LINEブロックがまだ既読でない（未知の）ものか。 */
+    private boolean isUnknownLineBlock(
+            BlockInfo block,
+            java.util.IdentityHashMap<BlockInfo, String> lineContext) {
+        String plainHash = hashFor(KIND_LINE, hashTextOf(block));
+        if (block.mediaLabel != null) return !seenHashes.contains(plainHash);
+        String contextHash = hashFor(KIND_LINE, lineSeenKey(
+                cleanLineForReading(block.text), lineContext.get(block)));
+        return !seenHashes.contains(plainHash)
+                || !seenHashes.contains(contextHash);
+    }
+
+    /**
+     * LINEブロックを既読登録だけする。新規に登録した発言らしい
+     * ブロック（未読区切り自体を除く）なら true。
+     */
+    private boolean markLineBaselineBlock(
+            BlockInfo block,
+            java.util.IdentityHashMap<BlockInfo, String> lineContext,
+            long now) {
+        boolean unknown = isUnknownLineBlock(block, lineContext);
+        String h = hashFor(KIND_LINE, hashTextOf(block));
+        markSeen(h);
+        if (block.mediaLabel == null) {
+            markSeen(hashFor(KIND_LINE, lineSeenKey(
+                    cleanLineForReading(block.text), lineContext.get(block))));
+            if (!block.quotePreview && !block.combinedParent) {
+                recordLineText(cleanLineForReading(block.text), now,
+                        block.bounds != null ? block.bounds.top
+                                : Integer.MAX_VALUE);
+            }
+        } else {
+            mediaSeenAtMs.put(h, now);
+        }
+        return unknown
+                && !block.text.contains("ここから未読メッセージ");
+    }
+
+    /**
+     * 初見ブロックの下に既読の発言があるか。下の発言に数えるのは
+     * getText() に文字があり、LINEのUI文言でないものだけ（時刻・
+     * 入力欄・下部ボタンを数えると新着まで消えるため）。
+     */
+    private boolean hasSeenGenuineLineBelow(
+            BlockInfo candidate, List<BlockInfo> kept,
+            java.util.IdentityHashMap<BlockInfo, String> lineContext) {
+        if (candidate.bounds == null) return false;
+        int candidateCenter = (candidate.bounds.top + candidate.bounds.bottom) / 2;
+        for (BlockInfo other : kept) {
+            if (other == candidate || other.bounds == null
+                    || other.mediaLabel != null) continue;
+            int otherCenter = (other.bounds.top + other.bounds.bottom) / 2;
+            if (otherCenter <= candidateCenter) continue;
+            if (other.plainText == null || other.plainText.trim().isEmpty()) {
+                continue;
+            }
+            String clean = cleanLineForReading(other.text);
+            if (clean.length() < 2 || lineUiReason(clean) != null) continue;
+            // 短文は本文だけ既読でも別発言の可能性があるため、文脈付き
+            // キーが既読の場合だけ「既読の発言」と数える（長文は
+            // 文脈付きキー＝本文キーになる）。
+            String contextHash = hashFor(KIND_LINE, lineSeenKey(
+                    clean, lineContext.get(other)));
+            if (seenHashes.contains(contextHash)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**
@@ -3844,6 +4133,7 @@ public class SelectionReadService extends AccessibilityService {
         }
         handler.removeCallbacks(hideRunnable); // 再生中は消さない
         if (button != null) button.setText("止める");
+        autoPlaybackDiagBlock = null;
         player.start(selectedText);
         updateIndicator();
     }

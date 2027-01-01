@@ -94,6 +94,15 @@ public class ServiceTest {
     }
 
     static String diagLog() {
+        return SharedPreferences.get("auto_diag").getString("log", "")
+                + "\n" + talkDiagLog();
+    }
+
+    static String talkDiagLog() {
+        return SharedPreferences.get("auto_diag").getString("talk_log", "");
+    }
+
+    static String normalDiagLog() {
         return SharedPreferences.get("auto_diag").getString("log", "");
     }
 
@@ -147,6 +156,30 @@ public class ServiceTest {
                     ? node(LINE, m[0], 450, top, 1040, top + 110)
                     : node(LINE, m[0], 160, top, 820, top + 110));
             top += 170;
+        }
+        AccessibilityService.root = root;
+        event(LINE);
+    }
+
+    /** 位置固定のLINEトーク画面。rows は {本文, 上端Y, own?1:0}。 */
+    static void lineScreenFixed(String title, String[][] rows) {
+        AccessibilityNodeInfo root = node(LINE, "", 0, 0, 1080, 2400);
+        if (title != null) {
+            root.children.add(node(LINE, title, 150, 70, 700, 150));
+        }
+        for (String[] row : rows) {
+            int top = Integer.parseInt(row[1]);
+            boolean own = row.length > 2 && "1".equals(row[2]);
+            if ("__IMAGE__".equals(row[0])) {
+                AccessibilityNodeInfo image =
+                        descNode(LINE, "画像", 160, top, 620, top + 300);
+                image.className = "android.widget.ImageView";
+                root.children.add(image);
+            } else {
+                root.children.add(own
+                        ? node(LINE, row[0], 450, top, 1040, top + 110)
+                        : node(LINE, row[0], 160, top, 820, top + 110));
+            }
         }
         AccessibilityService.root = root;
         event(LINE);
@@ -623,6 +656,9 @@ public class ServiceTest {
                 "back-button talk title diag line: " + diag);
         check(!diag.contains("佐藤さん") && !diag.contains("山田さん"),
                 "back-button diag has no talk title itself");
+        check(talkDiagLog().contains("トーク名判定変化")
+                        && !normalDiagLog().contains("トーク名判定変化"),
+                "back-button talk diag is in separate frame");
         lineScreenWithBack("佐藤さん", new String[][]{
                 {"佐藤さんの過去の発言その一です", "0"},
                 {"佐藤さんの過去の発言その二です", "0"},
@@ -711,6 +747,231 @@ public class ServiceTest {
                 "divider-top diag shows divider: " + diag);
     }
 
+    // v0.6.11: 文末記号で終わる返信は安定確認を待たず即読み始める
+    static void fastStartCompleteSentence() throws Exception {
+        freshService();
+        museScreen("過去の返信なのだ。これは既読登録だけされるはずなのだ。");
+        settle(2000);
+        check(spoken().isEmpty(), "fast-complete baseline");
+        museScreen("過去の返信なのだ。これは既読登録だけされるはずなのだ。",
+                "新しい返信なのだ。これは十分に長い文章なのだ。");
+        settle(200);
+        check(spoken().equals(Arrays.asList(
+                        "新しい返信なのだ。", "これは十分に長い文章なのだ。")),
+                "fast-complete spoken within 200ms: " + spoken());
+        check(diagLog().contains("再生開始 初出から")
+                        && diagLog().contains("内訳 前項目待ち")
+                        && diagLog().contains("合成")
+                        && diagLog().contains("順序待ち"),
+                "fast-complete diag keeps elapsed and breakdown");
+    }
+
+    // v0.6.11: 途中で読み始めても続きは差分だけを順番に読み、二重読みしない
+    static void fastStartStreamingDiff() throws Exception {
+        freshService();
+        museScreen("過去の返信なのだ。これは既読登録だけされるはずなのだ。");
+        settle(2000);
+        String partial = "これは途中の返信なのだ。まず一つ目を説明するのだ。";
+        museScreen("過去の返信なのだ。これは既読登録だけされるはずなのだ。",
+                partial);
+        settle(500);
+        check(spoken().equals(Arrays.asList(
+                        "これは途中の返信なのだ。", "まず一つ目を説明するのだ。")),
+                "fast-stream partial read first: " + spoken());
+        museScreen("過去の返信なのだ。これは既読登録だけされるはずなのだ。",
+                partial + "次に二つ目を説明するのだ。");
+        settle(1000);
+        check(spoken().equals(Arrays.asList(
+                        "これは途中の返信なのだ。", "まず一つ目を説明するのだ。",
+                        "次に二つ目を説明するのだ。")),
+                "fast-stream continuation diff only, in order: " + spoken());
+    }
+
+    // v0.6.11: 文末記号のないブロックは即確定せず、短い安定確認後に読む
+    static void fastStartNonCompleteWaitsBriefly() throws Exception {
+        freshService();
+        museScreen("過去の返信なのだ。これは既読登録だけされるはずなのだ。");
+        settle(2000);
+        museScreen("過去の返信なのだ。これは既読登録だけされるはずなのだ。",
+                "これは文末記号のない長い返信の文章なのだ");
+        settle(100);
+        check(spoken().isEmpty(),
+                "fast-noncomplete not spoken immediately: " + spoken());
+        settle(500);
+        check(countSpoken("これは文末記号のない長い返信の文章なのだ") == 1,
+                "fast-noncomplete spoken after brief stability check");
+    }
+
+    // v0.6.11: LINE新着も収集待ち短縮で早く読み始める
+    static void fastStartLine() throws Exception {
+        freshService();
+        lineScreen("ぼよーん", new String[][]{
+                {"過去の発言です", "0"}});
+        settle(2000);
+        check(spoken().isEmpty(), "fast-line baseline");
+        lineScreen("ぼよーん", new String[][]{
+                {"過去の発言です", "0"},
+                {"新しい発言です", "0"}});
+        settle(700);
+        check(spoken().equals(Arrays.asList("新しい発言です")),
+                "fast-line spoken within 700ms: " + spoken());
+    }
+
+
+    // 段階表示（上から順）: 後から出た過去分を読まず、その後の新着は読む
+    static void stagedTopDown() throws Exception {
+        freshService();
+        lineListScreen();
+        settle(2000);
+        lineScreenFixed("山田さん", new String[][]{
+                {"過去の発言その一です", "320", "0"},
+                {"過去の発言その二です", "490", "0"}});
+        settle(600);
+        lineScreenFixed("山田さん", new String[][]{
+                {"過去の発言その一です", "320", "0"},
+                {"過去の発言その二です", "490", "0"},
+                {"過去の発言その三です", "660", "0"},
+                {"過去の発言その四です", "830", "0"},
+                {"過去の発言その五です", "1000", "0"}});
+        settle(3000);
+        check(spoken().isEmpty(), "staged-top-down past not read: " + spoken());
+        lineScreenFixed("山田さん", new String[][]{
+                {"過去の発言その一です", "320", "0"},
+                {"過去の発言その二です", "490", "0"},
+                {"過去の発言その三です", "660", "0"},
+                {"過去の発言その四です", "830", "0"},
+                {"過去の発言その五です", "1000", "0"},
+                {"段階表示の後の新着です", "1170", "0"}});
+        settle(3000);
+        check(spoken().equals(Arrays.asList("段階表示の後の新着です")),
+                "staged-top-down later new read");
+    }
+
+    // 段階表示（下から順）: 上の過去分が遅れて出ても読まない
+    static void stagedBottomUp() throws Exception {
+        freshService();
+        lineListScreen();
+        settle(2000);
+        lineScreenFixed("山田さん", new String[][]{
+                {"過去の発言その四です", "830", "0"},
+                {"過去の発言その五です", "1000", "0"}});
+        settle(600);
+        lineScreenFixed("山田さん", new String[][]{
+                {"過去の発言その一です", "320", "0"},
+                {"過去の発言その二です", "490", "0"},
+                {"過去の発言その三です", "660", "0"},
+                {"過去の発言その四です", "830", "0"},
+                {"過去の発言その五です", "1000", "0"}});
+        settle(3000);
+        check(spoken().isEmpty(), "staged-bottom-up past not read: " + spoken());
+        lineScreenFixed("山田さん", new String[][]{
+                {"過去の発言その一です", "320", "0"},
+                {"過去の発言その二です", "490", "0"},
+                {"過去の発言その三です", "660", "0"},
+                {"過去の発言その四です", "830", "0"},
+                {"過去の発言その五です", "1000", "0"},
+                {"段階表示の後の新着です", "1170", "0"}});
+        settle(3000);
+        check(spoken().equals(Arrays.asList("段階表示の後の新着です")),
+                "staged-bottom-up later new read");
+    }
+
+    // 画像だけ遅れて表示されても過去分として読まない
+    static void stagedImageLate() throws Exception {
+        freshService();
+        lineListScreen();
+        settle(2000);
+        lineScreenFixed("山田さん", new String[][]{
+                {"過去の発言その一です", "320", "0"},
+                {"過去の発言その二です", "830", "0"}});
+        settle(2500);
+        lineScreenFixed("山田さん", new String[][]{
+                {"過去の発言その一です", "320", "0"},
+                {"__IMAGE__", "490", "0"},
+                {"過去の発言その二です", "830", "0"}});
+        settle(3000);
+        check(spoken().isEmpty(), "staged-image-late past image not read: " + spoken());
+        lineScreenFixed("山田さん", new String[][]{
+                {"過去の発言その一です", "320", "0"},
+                {"__IMAGE__", "490", "0"},
+                {"過去の発言その二です", "830", "0"},
+                {"画像の後の新着です", "1000", "0"}});
+        settle(3000);
+        check(spoken().equals(Arrays.asList("画像の後の新着です")),
+                "staged-image-late later new read");
+    }
+
+    // 新着が安定確認待ちの間に自分が返信しても、新着を読む
+    static void newThenOwnReply() throws Exception {
+        freshService();
+        lineScreenFixed("ぼよーん", new String[][]{
+                {"過去の発言です", "1500", "0"}});
+        settle(3000);
+        check(spoken().isEmpty(), "new-own-reply baseline");
+        lineScreenFixed("ぼよーん", new String[][]{
+                {"過去の発言です", "1500", "0"},
+                {"新しい発言が届いているところ", "1670", "0"}});
+        settle(100);
+        lineScreenFixed("ぼよーん", new String[][]{
+                {"過去の発言です", "1500", "0"},
+                {"新しい発言が届いているところ", "1670", "0"},
+                {"了解、ありがとう", "1840", "1"}});
+        settle(3000);
+        check(spoken().equals(Arrays.asList("新しい発言が届いているところ")),
+                "new-own-reply new read, own not read: " + spoken());
+    }
+
+    // 同じトークへ戻り段階表示でも既読短文を読まず、離れている間の新着だけ読む
+    static void returnStagedSeenShort() throws Exception {
+        freshService();
+        lineScreenFixed("ぼよーん", new String[][]{
+                {"明日の集合は駅前でお願いします", "1500", "0"},
+                {"了解です", "1670", "0"},
+                {"15時でお願いします", "1840", "0"}});
+        settle(3000);
+        check(spoken().isEmpty(), "return-staged baseline");
+        lineListScreen();
+        settle(15000);
+        lineScreenFixed("ぼよーん", new String[][]{
+                {"明日の集合は駅前でお願いします", "1500", "0"},
+                {"15時でお願いします", "1840", "0"}});
+        settle(600);
+        lineScreenFixed("ぼよーん", new String[][]{
+                {"明日の集合は駅前でお願いします", "1500", "0"},
+                {"了解です", "1670", "0"},
+                {"15時でお願いします", "1840", "0"},
+                {"離れている間の新着です", "2010", "0"}});
+        settle(3000);
+        check(spoken().equals(Arrays.asList("離れている間の新着です")),
+                "return-staged only new while away read: " + spoken());
+    }
+
+    // トーク名が取れない場合、一覧→2つ目のトークで過去分を読まない
+    static void titleUnavailableSecondTalk() throws Exception {
+        freshService();
+        lineScreenFixed("山田さん", new String[][]{
+                {"山田さんの過去の発言です", "320", "0"}});
+        settle(3000);
+        check(spoken().isEmpty(), "title-unavailable first talk baseline");
+        lineListScreen();
+        settle(2000);
+        lineScreenFixed(null, new String[][]{
+                {"名前なしトークの過去その一です", "320", "0"},
+                {"名前なしトークの過去その二です", "490", "0"},
+                {"名前なしトークの過去その三です", "660", "0"}});
+        settle(3000);
+        check(spoken().isEmpty(),
+                "title-unavailable second talk past not read: " + spoken());
+        lineScreenFixed(null, new String[][]{
+                {"名前なしトークの過去その一です", "320", "0"},
+                {"名前なしトークの過去その二です", "490", "0"},
+                {"名前なしトークの過去その三です", "660", "0"},
+                {"名前なしトークの新着です", "830", "0"}});
+        settle(3000);
+        check(spoken().equals(Arrays.asList("名前なしトークの新着です")),
+                "title-unavailable later new read");
+    }
+
     public static void main(String[] args) throws Exception {
         callTest(15000);
         callTest(40000);
@@ -733,6 +994,16 @@ public class ServiceTest {
         lineBodyDiagMaskedInOtherApp();
         diagDedupeScanAndSeenOnly();
         scanBeforeOnDoneKeepsQueue();
+        fastStartCompleteSentence();
+        fastStartStreamingDiff();
+        fastStartNonCompleteWaitsBriefly();
+        fastStartLine();
+        stagedTopDown();
+        stagedBottomUp();
+        stagedImageLate();
+        newThenOwnReply();
+        returnStagedSeenShort();
+        titleUnavailableSecondTalk();
         longGrowing();
         System.out.println("ALL PASS (service)");
     }

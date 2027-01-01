@@ -48,6 +48,9 @@ class TextPlayer {
     interface Listener {
         /** 再生進捗（任意スレッドから呼ばれる）。 */
         default void onProgress(int index, int total) { }
+        /** 最初の音が鳴り始めた（任意スレッド）。synthMs は開始から
+         * 最初の文の音声が用意できるまでの時間。診断の内訳用。 */
+        default void onPlaybackStarted(long synthMs) { }
         /** 再生終了（完了・停止・失敗いずれも。任意スレッドから呼ばれる）。 */
         void onDone(Exception error);
     }
@@ -183,6 +186,7 @@ class TextPlayer {
     private void playAll(Session session, List<String> sentences, int speechRate,
                          VoiceCatalog.Entry entry) {
         Exception error = null;
+        long playStartedAtMs = System.currentTimeMillis();
         try {
             VoicevoxEngine engine = VoicevoxEngine.get(context);
             // 最初の文の合成を先に投げ、AudioTrack生成と並行させる
@@ -231,6 +235,8 @@ class TextPlayer {
                     track.play();
                     if (session.ducked) track.setVolume(DUCK_VOLUME);
                     started = true;
+                    session.listener.onPlaybackStarted(Math.max(0,
+                            System.currentTimeMillis() - playStartedAtMs));
                 }
                 int offset = 0;
                 while (offset < pcm.length && !session.stopRequested) {
