@@ -4,13 +4,19 @@ import android.content.Context;
 import android.content.SharedPreferences;
 import android.util.Log;
 
+import java.io.BufferedReader;
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.InputStreamReader;
 import java.io.OutputStream;
+import java.nio.charset.StandardCharsets;
 
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 
@@ -45,30 +51,92 @@ final class VoicevoxEngine {
     static volatile int lastChars = -1;
     static volatile int cpuThreads = -1;
 
+    // 自動初期化の状態（メイン画面表示・診断用）。状態は diag prefs にも残す。
+    static volatile String initState = "未初期化"; // 未初期化/初期化中/初期化済み/初期化失敗
+    static volatile String initError = "";
+
+    static boolean isInitialized() {
+        return instance != null;
+    }
+
+    private static void recordInit(Context context, String state, String error,
+                                   long ms, boolean reextracted) {
+        initState = state;
+        initError = error != null ? error : "";
+        context.getSharedPreferences("diag", Context.MODE_PRIVATE).edit()
+                .putString("autoInitState", state)
+                .putString("autoInitError", initError)
+                .putLong("autoInitMs", ms)
+                .putBoolean("autoInitReextracted", reextracted)
+                .putLong("autoInitAt", System.currentTimeMillis())
+                .apply();
+        Log.i(TAG, "auto-init " + state + " ms=" + ms
+                + " reextracted=" + reextracted
+                + (initError.isEmpty() ? "" : " error=" + initError));
+    }
+
     private VoicevoxEngine(Synthesizer synthesizer, Context appContext) {
         this.synthesizer = synthesizer;
         this.appContext = appContext;
     }
 
+    /**
+     * エンジンを取得する。未初期化なら自動で初期化する（辞書・モデルの
+     * 展開状態を検証し、壊れていれば再展開する）。TTSサービス経由でも
+     * 手動初期化なしで読めるようにするための入口。
+     */
     static synchronized VoicevoxEngine get(Context context) throws Exception {
         if (instance == null) {
-            instance = create(context.getApplicationContext());
+            Context app = context.getApplicationContext();
+            long t0 = System.currentTimeMillis();
+            recordInit(app, "初期化中", "", 0, false);
+            try {
+                instance = create(app, false);
+                recordInit(app, "初期化済み", "",
+                        System.currentTimeMillis() - t0, lastReextracted);
+            } catch (Exception e) {
+                // 展開状態の破損を疑い、強制再展開して1回だけ再試行する
+                Log.e(TAG, "engine init failed, retry with re-extract", e);
+                try {
+                    instance = create(app, true);
+                    recordInit(app, "初期化済み", "",
+                            System.currentTimeMillis() - t0, true);
+                } catch (Exception e2) {
+                    recordInit(app, "初期化失敗", String.valueOf(e2),
+                            System.currentTimeMillis() - t0, true);
+                    throw e2;
+                }
+            }
         }
         return instance;
     }
 
-    private static VoicevoxEngine create(Context context) throws Exception {
+    private static volatile boolean lastReextracted = false;
+
+    private static VoicevoxEngine create(Context context,
+                                         boolean forceExtract) throws Exception {
         File base = new File(context.getFilesDir(), "voicevox");
         File dictDir = new File(base, "dict/open_jtalk_dic_utf_8-1.11");
         File modelFile = new File(base, "model/0.vvm");
-        if (!new File(dictDir, "sys.dic").exists()) {
-            Log.i(TAG, "extracting dictionary...");
-            copyAssetTree(context, "dict", new File(base, "dict"));
+        lastReextracted = false;
+        // 展開状態を検証する。辞書assetは圧縮されているため openFd では
+        // 実サイズが取れず、存在＋非空だけでは途中終了・破損を見分けられない。
+        // そのため全ファイル展開後に完了マーカー（相対パスとサイズの一覧）を
+        // 付け、判定はマーカー＋サイズ照合で行う。展開開始時にマーカーを
+        // 消すので、途中終了した展開は次回必ずやり直しになる。
+        File dictRoot = new File(base, "dict");
+        if (forceExtract || !dictIntact(context, dictRoot)) {
+            Log.i(TAG, "extracting dictionary... force=" + forceExtract);
+            new File(dictRoot, DICT_MARKER).delete();
+            copyAssetTree(context, "dict", dictRoot);
+            writeDictMarker(context, dictRoot);
+            lastReextracted = true;
         }
-        if (!modelFile.exists() || modelFile.length() == 0) {
-            Log.i(TAG, "extracting voice model...");
+        if (forceExtract || !assetFileIntact(context, "model/0.vvm", modelFile)) {
+            Log.i(TAG, "extracting voice model... force=" + forceExtract);
             modelFile.getParentFile().mkdirs();
             copyAsset(context, "model/0.vvm", modelFile);
+            lastReextracted = true;
         }
 
         String nativeDir = context.getApplicationInfo().nativeLibraryDir;
@@ -170,7 +238,10 @@ final class VoicevoxEngine {
         AudioQuery query = synthesizer.createAudioQuery(text, styleId);
         double speed = speechRate / 100.0;
         if (speed < 0.5) speed = 0.5;
-        if (speed > 2.0) speed = 2.0;
+        // 上限は画面設定の最大300%に合わせる。VOICEVOX CORE 0.17.3 の
+        // AudioQuery.validate() が speedScale に課すのは「負・NaN・±infinity
+        // でないこと」だけで、2.0超も許容される（同梱core-srcのAudioQuery.java）。
+        if (speed > 3.0) speed = 3.0;
         query.speedScale = speed;
         double pitchScale = (pitch / 100.0 - 1.0) * 0.2;
         if (pitchScale < -0.15) pitchScale = -0.15;
@@ -225,6 +296,106 @@ final class VoicevoxEngine {
         byte[] pcm = new byte[wav.length - 44];
         System.arraycopy(wav, 44, pcm, 0, pcm.length);
         return pcm;
+    }
+
+    /** asset の実サイズ。圧縮assetで取得できない場合は -1。 */
+    private static long assetLength(Context context, String assetPath) {
+        try (android.content.res.AssetFileDescriptor fd =
+                     context.getAssets().openFd(assetPath)) {
+            return fd.getLength();
+        } catch (Exception e) {
+            return -1;
+        }
+    }
+
+    /** 展開済みファイルが asset と同じサイズか（サイズ不明時は存在＋非空）。 */
+    private static boolean assetFileIntact(Context context, String assetPath, File dest) {
+        if (!dest.exists() || dest.length() == 0) return false;
+        long expected = assetLength(context, assetPath);
+        return expected < 0 || dest.length() == expected;
+    }
+
+    /** 辞書展開の完了マーカー（dict直下。OpenJtalkの辞書dirの外に置く）。 */
+    private static final String DICT_MARKER = ".extract-complete";
+
+    /** assetツリー内の全ファイルの相対パスを集める。 */
+    private static void collectAssetFiles(Context context, String assetPath,
+                                          String relPrefix, List<String> out)
+            throws IOException {
+        String[] children = context.getAssets().list(assetPath);
+        if (children == null || children.length == 0) {
+            if (!relPrefix.isEmpty()) out.add(relPrefix);
+            return;
+        }
+        for (String child : children) {
+            collectAssetFiles(context, assetPath + "/" + child,
+                    relPrefix.isEmpty() ? child : relPrefix + "/" + child, out);
+        }
+    }
+
+    /**
+     * 辞書が完全に展開済みか。完了マーカーに記録された全ファイルが
+     * 記録どおりのサイズで揃っている場合だけ true。
+     * マーカーが無い（途中終了・旧バージョンからの更新）場合は false。
+     */
+    private static boolean dictIntact(Context context, File dictRoot) {
+        File marker = new File(dictRoot, DICT_MARKER);
+        if (!marker.exists()) return false;
+        try {
+            Map<String, Long> recorded = new HashMap<>();
+            try (BufferedReader reader = new BufferedReader(new InputStreamReader(
+                    new FileInputStream(marker), StandardCharsets.UTF_8))) {
+                String line;
+                while ((line = reader.readLine()) != null) {
+                    int tab = line.lastIndexOf('\t');
+                    if (tab <= 0) return false;
+                    recorded.put(line.substring(0, tab),
+                            Long.parseLong(line.substring(tab + 1)));
+                }
+            }
+            List<String> files = new ArrayList<>();
+            collectAssetFiles(context, "dict", "", files);
+            if (recorded.size() != files.size()) return false;
+            for (String rel : files) {
+                Long size = recorded.get(rel);
+                File dest = new File(dictRoot, rel);
+                if (size == null || size <= 0 || !dest.exists()
+                        || dest.length() != size) {
+                    return false;
+                }
+                // asset実サイズが取れる場合（無圧縮asset）はそれとも照合する
+                long expected = assetLength(context, "dict/" + rel);
+                if (expected >= 0 && dest.length() != expected) return false;
+            }
+            return true;
+        } catch (Exception e) {
+            Log.w(TAG, "dictionary marker check failed", e);
+            return false;
+        }
+    }
+
+    /** 全ファイル展開後に完了マーカー（相対パスとサイズの一覧）を書く。 */
+    private static void writeDictMarker(Context context, File dictRoot) throws IOException {
+        List<String> files = new ArrayList<>();
+        collectAssetFiles(context, "dict", "", files);
+        StringBuilder sb = new StringBuilder();
+        for (String rel : files) {
+            File dest = new File(dictRoot, rel);
+            if (!dest.exists() || dest.length() == 0) {
+                throw new IOException("dictionary file missing after extract: " + rel);
+            }
+            sb.append(rel).append('\t').append(dest.length()).append('\n');
+        }
+        dictRoot.mkdirs();
+        File tmp = new File(dictRoot, DICT_MARKER + ".tmp");
+        try (OutputStream out = new FileOutputStream(tmp)) {
+            out.write(sb.toString().getBytes(StandardCharsets.UTF_8));
+        }
+        File marker = new File(dictRoot, DICT_MARKER);
+        marker.delete();
+        if (!tmp.renameTo(marker)) {
+            throw new IOException("rename failed: " + marker);
+        }
     }
 
     private static void copyAssetTree(Context context, String assetPath, File destDir) throws IOException {

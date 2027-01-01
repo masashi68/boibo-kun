@@ -14,7 +14,8 @@ public class CheckTtsDataActivity extends Activity {
         super.onCreate(savedInstanceState);
         Intent result = new Intent();
         ArrayList<String> available = new ArrayList<>();
-        available.add("ja-JP");
+        // CHECK_TTS_DATA の音声名は ISO 639-2/T + ISO 3166（3文字）形式。
+        available.add("jpn-JPN");
         result.putStringArrayListExtra(TextToSpeech.Engine.EXTRA_AVAILABLE_VOICES, available);
         result.putStringArrayListExtra(TextToSpeech.Engine.EXTRA_UNAVAILABLE_VOICES,
                 new ArrayList<>());

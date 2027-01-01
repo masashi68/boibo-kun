@@ -33,16 +33,47 @@ public class BoiboTtsService extends TextToSpeechService {
     });
 
     @Override
+    public void onCreate() {
+        super.onCreate();
+        // バインド直後から裏で自動初期化を始める。更新直後の初回リクエストで
+        // 辞書・モデル展開を待たされて読めなくなるのを防ぐ。
+        if (!VoicevoxEngine.isInitialized()) {
+            new Thread(() -> {
+                try {
+                    VoicevoxEngine.get(this);
+                    Log.i(TAG, "engine auto-initialized on bind");
+                } catch (Exception e) {
+                    Log.e(TAG, "engine auto-init on bind failed", e);
+                }
+            }, "boibokun-auto-init").start();
+        }
+    }
+
+    @Override
     protected String[] onGetLanguage() {
-        return new String[]{"ja", "JP", ""};
+        // TextToSpeechService の仕様どおり ISO 639-2/T（3文字）と
+        // ISO 3166（3文字）で返す。"ja"/"JP" だと他アプリから
+        // 日本語非対応と判定されることがある。
+        return new String[]{"jpn", "JPN", ""};
+    }
+
+    /** 言語コードが日本語か（2文字 ja と3文字 jpn の両方を受ける）。 */
+    private static boolean isJapanese(String lang) {
+        return lang != null && ("ja".equalsIgnoreCase(lang)
+                || "jpn".equalsIgnoreCase(lang));
     }
 
     @Override
     protected int onIsLanguageAvailable(String lang, String country, String variant) {
-        if ("ja".equals(lang)) {
+        if (!isJapanese(lang)) {
+            return TextToSpeech.LANG_NOT_SUPPORTED;
+        }
+        if (country == null || country.isEmpty()
+                || "JP".equalsIgnoreCase(country)
+                || "JPN".equalsIgnoreCase(country)) {
             return TextToSpeech.LANG_COUNTRY_AVAILABLE;
         }
-        return TextToSpeech.LANG_NOT_SUPPORTED;
+        return TextToSpeech.LANG_AVAILABLE;
     }
 
     @Override
@@ -60,6 +91,16 @@ public class BoiboTtsService extends TextToSpeechService {
     @Override
     public int onLoadVoice(String voiceName) {
         return VOICE_NAME.equals(voiceName) ? TextToSpeech.SUCCESS : TextToSpeech.ERROR;
+    }
+
+    @Override
+    public int onIsValidVoiceName(String voiceName) {
+        return VOICE_NAME.equals(voiceName) ? TextToSpeech.SUCCESS : TextToSpeech.ERROR;
+    }
+
+    @Override
+    public String onGetDefaultVoiceNameFor(String lang, String country, String variant) {
+        return isJapanese(lang) ? VOICE_NAME : null;
     }
 
     @Override
@@ -93,9 +134,11 @@ public class BoiboTtsService extends TextToSpeechService {
             callback.done();
             return;
         }
+        // 先に start してから初期化を待つ。初期化（展開含む）に時間が
+        // かかっても、クライアント側で無応答タイムアウトにならないように。
+        callback.start(VoicevoxEngine.SAMPLE_RATE, AudioFormat.ENCODING_PCM_16BIT, 1);
         try {
             VoicevoxEngine engine = VoicevoxEngine.get(this);
-            callback.start(VoicevoxEngine.SAMPLE_RATE, AudioFormat.ENCODING_PCM_16BIT, 1);
             int maxBuffer = Math.max(1024, callback.getMaxBufferSize());
 
             // 先読み: 次文の合成を別スレッドで進めながら現在文を送出する

@@ -27,7 +27,8 @@ public class PackageReplacedReceiver extends BroadcastReceiver {
         try {
             SharedPreferences prefs = context.getSharedPreferences(
                     SelectionReadService.AUTO_PREFS, Context.MODE_PRIVATE);
-            boolean autoOn = prefs.getBoolean(SelectionReadService.AUTO_KEY, false);
+            boolean autoOn = prefs.getBoolean(SelectionReadService.AUTO_KEY, false)
+                    || prefs.getBoolean(SelectionReadService.AUTO_LINE_KEY, false);
             long connectedAt = prefs.getLong(
                     SelectionReadService.SERVICE_CONNECTED_AT_KEY, 0);
             long disconnectedAt = prefs.getLong(

@@ -49,7 +49,13 @@ public class MainActivity extends Activity {
         layout.setPadding(pad, pad, pad, pad);
 
         TextView title = new TextView(this);
-        title.setText("読み上げボイボ君");
+        String versionName = "";
+        try {
+            versionName = getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
+        } catch (Exception ignored) {
+        }
+        title.setText(versionName == null || versionName.isEmpty()
+                ? "読み上げボイボ君" : "読み上げボイボ君 v" + versionName);
         title.setTextSize(24);
         layout.addView(title);
 
@@ -78,13 +84,8 @@ public class MainActivity extends Activity {
         layout.addView(serviceBanner);
 
         status = new TextView(this);
-        status.setText("状態: 未初期化（初回は辞書とモデルの展開に少し時間がかかります）");
         layout.addView(status);
-
-        Button initButton = new Button(this);
-        initButton.setText("エンジンを初期化する");
-        initButton.setOnClickListener(v -> initialize());
-        layout.addView(initButton);
+        updateEngineStatus();
 
         testButton = new Button(this);
         testButton.setOnClickListener(v -> testSpeak(false));
@@ -198,7 +199,7 @@ public class MainActivity extends Activity {
         updateAccessibilityStatus();
 
         TextView autoTitle = new TextView(this);
-        autoTitle.setText("\nMuse自動読み上げ（実験）");
+        autoTitle.setText("\n自動読み上げ（実験）");
         autoTitle.setTextSize(18);
         layout.addView(autoTitle);
         Switch autoSwitch = new Switch(this);
@@ -222,6 +223,25 @@ public class MainActivity extends Activity {
             updateAccessibilityStatus();
         });
         layout.addView(autoSwitch);
+        Switch lineSwitch = new Switch(this);
+        lineSwitch.setText("LINEの新しいメッセージを自動で読み上げる");
+        lineSwitch.setChecked(autoPrefs.getBoolean(
+                SelectionReadService.AUTO_LINE_KEY, false));
+        lineSwitch.setOnCheckedChangeListener((v, checked) -> {
+            autoPrefs.edit()
+                    .putBoolean(SelectionReadService.AUTO_LINE_KEY, checked).apply();
+            if (checked) {
+                requestNotificationPermission();
+                if (!SelectionReadService.isServiceEnabled(this)) {
+                    Toast.makeText(this,
+                            "常駐読み上げ（ユーザー補助）がオフです。"
+                                    + "上のボタンからオンに戻してください",
+                            Toast.LENGTH_LONG).show();
+                }
+            }
+            updateAccessibilityStatus();
+        });
+        layout.addView(lineSwitch);
         Switch ownSwitch = new Switch(this);
         ownSwitch.setText("自分の文章も読む（既定オフ: 返信だけ読む）");
         ownSwitch.setChecked(autoPrefs.getBoolean(
@@ -236,7 +256,11 @@ public class MainActivity extends Activity {
                 + "自分の発言は右寄せ表示で判定して除外しますが、判定が外れる場合は"
                 + "診断ログの「自分の発言として除外」行を確認してください。"
                 + "Muse側の読み上げ音声添付と重なることもあります。"
-                + "再生中は浮動ボタン「止める」で止められます。既定はオフです。");
+                + "再生中は浮動ボタン「止める」で止められます。既定はオフです。\n"
+                + "LINEも対象にできます（トーク画面を開いている間だけ読みます。"
+                + "既読・時刻・スタンプ等は除外し、自分の発言は右寄せで判定します。"
+                + "短いメッセージも読むため、送信者名等を誤って読む場合があります。"
+                + "その場合は診断ログの [LINE] 行を確認してください）。");
         layout.addView(autoNote);
         seenCount = new TextView(this);
         layout.addView(seenCount);
@@ -292,10 +316,10 @@ public class MainActivity extends Activity {
 
         TextView howto = new TextView(this);
         howto.setText("\n登録手順:\n"
-                + "1. 上の「エンジンを初期化する」を押して完了を待つ\n"
-                + "2. 「TTS設定を開く」→ 優先するエンジンで「読み上げボイボ君」を選ぶ\n"
+                + "1. 「TTS設定を開く」→ 優先するエンジンで「読み上げボイボ君」を選ぶ\n"
                 + "   （設定 > ユーザー補助 > テキスト読み上げ でも可）\n"
-                + "3. 読書アプリ側で好みの読み上げ速度にして再生する（エンジン経由はアプリ側指定が優先）\n");
+                + "2. 読書アプリ側で好みの読み上げ速度にして再生する（エンジン経由はアプリ側指定が優先）\n"
+                + "エンジンは自動で初期化されます（初回だけ辞書とモデルの展開に少し時間がかかります）\n");
         layout.addView(howto);
 
         ScrollView scroll = new ScrollView(this);
@@ -309,6 +333,7 @@ public class MainActivity extends Activity {
         super.onResume();
         StatusWidgetProvider.refresh(this);
         if (diag != null) updateDiag();
+        if (status != null) updateEngineStatus();
         if (accessibilityStatus != null) updateAccessibilityStatus();
         if (autoDiag != null) updateAutoDiag();
         if (currentVoice != null) updateCurrentVoice();
@@ -351,7 +376,8 @@ public class MainActivity extends Activity {
         if (serviceBanner == null) return;
         android.content.SharedPreferences prefs = getSharedPreferences(
                 SelectionReadService.AUTO_PREFS, MODE_PRIVATE);
-        boolean autoOn = prefs.getBoolean(SelectionReadService.AUTO_KEY, false);
+        boolean autoOn = prefs.getBoolean(SelectionReadService.AUTO_KEY, false)
+                || prefs.getBoolean(SelectionReadService.AUTO_LINE_KEY, false);
         long connectedAt = prefs.getLong(
                 SelectionReadService.SERVICE_CONNECTED_AT_KEY, 0);
         long disconnectedAt = prefs.getLong(
@@ -413,8 +439,14 @@ public class MainActivity extends Activity {
     private void updateDiag() {
         android.content.SharedPreferences p = getSharedPreferences("diag", MODE_PRIVATE);
         long synthMs = p.getLong("lastSynthMs", -1);
+        String initInfo = "\n自動初期化: " + p.getString("autoInitState", "未初期化")
+                + "（" + p.getLong("autoInitMs", 0) + " ms"
+                + (p.getBoolean("autoInitReextracted", false) ? "・再展開あり" : "")
+                + "）"
+                + (p.getString("autoInitError", "").isEmpty() ? ""
+                        : "\n自動初期化エラー: " + p.getString("autoInitError", ""));
         if (synthMs < 0) {
-            diag.setText("\n診断: まだ合成実績なし（テスト読み上げか読書アプリで再生後に更新）");
+            diag.setText("\n診断: まだ合成実績なし（テスト読み上げか読書アプリで再生後に更新）" + initInfo);
             return;
         }
         diag.setText(String.format(java.util.Locale.US,
@@ -431,13 +463,14 @@ public class MainActivity extends Activity {
                 p.getInt("lastRequestSentences", -1),
                 p.getLong("lastGapMs", -1),
                 100.0 / VoicePrefs.speedPercent(this),
-                VoicePrefs.speedPercent(this)));
+                VoicePrefs.speedPercent(this)) + initInfo);
     }
 
     private void updateCredit() {
         VoiceCatalog.Entry e = VoicePrefs.selectedEntry(this);
         credit.setText(VoiceCatalog.creditFor(e.character)
-                + "\n個人利用専用の試作です。公開・再配布はしません。");
+                + "\n非公式の個人開発アプリです（MITライセンス）。"
+                + "VOICEVOX公式とは無関係です。");
     }
 
     /** 現在選択中の声を表示する（声選択画面から戻ったとき onResume で更新）。 */
@@ -446,16 +479,19 @@ public class MainActivity extends Activity {
         currentVoice.setText("現在の声: " + e.character + " " + e.styleName);
     }
 
-    private void initialize() {
-        status.setText("状態: 初期化中…");
-        new Thread(() -> {
-            try {
-                VoicevoxEngine.get(this);
-                runOnUiThread(() -> status.setText("状態: 初期化完了"));
-            } catch (Exception e) {
-                runOnUiThread(() -> status.setText("状態: 初期化失敗 " + e));
-            }
-        }, "boibokun-init").start();
+    /** エンジンの自動初期化状態を表示するだけ（手動初期化ボタンは無い）。 */
+    private void updateEngineStatus() {
+        if (VoicevoxEngine.isInitialized()) {
+            status.setText("状態: 初期化済み（自動初期化）");
+            return;
+        }
+        android.content.SharedPreferences p = getSharedPreferences("diag", MODE_PRIVATE);
+        String state = p.getString("autoInitState", "未初期化");
+        String error = p.getString("autoInitError", "");
+        status.setText("状態: " + state
+                + ("未初期化".equals(state)
+                        ? "（読み上げ時に自動で初期化されます）" : "")
+                + (error.isEmpty() ? "" : " " + error));
     }
 
     /** 速度表示とテストボタン文言を現在値に合わせる。 */
@@ -474,7 +510,14 @@ public class MainActivity extends Activity {
         if (tts == null) {
             tts = new TextToSpeech(this, result -> {
                 if (result == TextToSpeech.SUCCESS) {
-                    tts.setLanguage(Locale.JAPAN);
+                    int langResult = tts.setLanguage(Locale.JAPAN);
+                    if (langResult == TextToSpeech.LANG_MISSING_DATA
+                            || langResult == TextToSpeech.LANG_NOT_SUPPORTED) {
+                        Toast.makeText(this,
+                                "日本語（jpn-JPN）が利用できません: " + langResult,
+                                Toast.LENGTH_LONG).show();
+                        return;
+                    }
                     speakNow(sampleOnly);
                 } else {
                     Toast.makeText(this, "TTS初期化失敗: " + result, Toast.LENGTH_LONG).show();

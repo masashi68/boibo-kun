@@ -49,8 +49,10 @@ import java.util.Map;
  * （com.facebook.aura）等の対象アプリの画面変化を見張り、新しく表示された
  * まとまったテキストブロックを選択中の声・設定速度で自動読み上げする。
  * 既読登録（初回）はスイッチをオンにした瞬間・対象パッケージ設定を
- * 変更した瞬間・サービス再起動直後の最初のスキャンだけ。アプリ切替時には
- * 既読登録しない（離れている間に届いた返信を既読化しないため）。
+ * 変更した瞬間だけ。サービス再起動直後は、永続化された既読履歴が
+ * 空の場合（本当の初回）だけ初回扱いにし、履歴があれば再起動後に
+ * 最初に見えた新着も通常どおり読む。アプリ切替時には既読登録しない
+ * （離れている間に届いた返信を既読化しないため）。
  * 添付カード表示等でイベントスキャンを取りこぼす場合に備え、対象アプリが
  * 前面にある間は1.5秒間隔の定期再スキャンでも拾う。新規ブロックは
  * ストリーミング途中の部分テキストを掴まないよう、同一内容を2回連続で
@@ -76,6 +78,13 @@ public class SelectionReadService extends AccessibilityService {
     // Muse自動読み上げ（実験）の設定。MainActivity の切り替えと共有する。
     static final String AUTO_PREFS = "auto_read";
     static final String AUTO_KEY = "muse_auto_read";
+    static final String AUTO_LINE_KEY = "line_auto_read"; // LINE自動読み上げ（既定オフ）
+    static final String MUSE_PACKAGE = "com.facebook.aura";
+    static final String LINE_PACKAGE = "jp.naver.line.android";
+    // 対象アプリ種別。既読ハッシュ・最小文字数・除外ルール・自分の発言
+    // 閾値をアプリ別に分けるために使う。
+    static final String KIND_MUSE = "Muse";
+    static final String KIND_LINE = "LINE";
     static final String AUTO_PACKAGE_KEY = "muse_auto_package"; // 手入力の対象パッケージ（部分一致）
     static final String AUTO_OWN_KEY = "muse_auto_read_own";   // 自分の文章も読む（既定オフ）
     // 状態インジケータ（画面端の小さな「読」丸）。サービス有効時のみ出るので、
@@ -188,7 +197,7 @@ public class SelectionReadService extends AccessibilityService {
     // 過去ログとして既読登録した直後でも、短時間内に画面下部で再確認
     // できたら誤判定として救済して読む窓。
     private static final long AUTO_PAST_RESCUE_WINDOW_MS = 10000;
-    private static final int AUTO_MAX_CHARS = 4000;    // 1回の自動読み上げ上限
+    private static final int AUTO_MAX_CHARS = 4000;    // キュー1項目の上限（超過分は分割して積む）
     // 定期再スキャン: 添付カード表示等でウィンドウが再構成され、イベント
     // スキャンが候補なし／既読のみで終わっても取りこぼさないための保険。
     // 対象アプリ前面時のみ0.5秒間隔。ただし候補集合が変わらない状態が
@@ -241,19 +250,49 @@ public class SelectionReadService extends AccessibilityService {
     // 過去ログとして既読登録したブロック（ハッシュ→登録時刻）。
     // 誤判定救済用に直近分だけ保持する。
     private final LinkedHashMap<String, Long> pastExcludedAtMs = new LinkedHashMap<>();
+    // LINEメディア（画像/スタンプ等）を読んだ時刻（ハッシュ→時刻）。
+    // 同じ大きさ・説明のメディアが後から再送された場合、一定時間後に
+    // 画面下部で再検出したら新しいものとして読み直すための記録。
+    private final LinkedHashMap<String, Long> mediaSeenAtMs = new LinkedHashMap<>();
+    private static final long AUTO_MEDIA_REPEAT_MS = 180000;
+    // LINEで画面に現れたテキスト（本文→初出時刻・位置）。リプライの
+    // 引用部分が既出の文と一致・包含・近似する場合に、引用だけ除いて
+    // 返信本文を読むため。時刻と位置を持つのは、今まさに読もうとして
+    // いるブロック自身を「既出」と誤認しないため（同一スキャンで
+    // 上にある元メッセージは既出として使ってよい）。
+    private static final class LineTextSeen {
+        long atMs;
+        int top = Integer.MAX_VALUE;
+        long scanSeq;
+    }
+    private long currentLineScanSeq = 0;
+    private final LinkedHashMap<String, LineTextSeen> recentLineTexts =
+            new LinkedHashMap<>();
+    // 直近の引用剥がし診断（引用の先頭・本文の先頭）。診断ログ用。
+    private String lastQuoteDiag = "";
     // 再生待ち行列（最大5件）。ブロック単位で持ち、初出時刻と画面上の
     // Y位置で表示順（上→下）に並べ替える。安定確認の確定タイミングが
     // ずれても、上のブロックが下のブロックより先に読まれるようにする。
+    // 上限に達した状態で同じ返信の続き（同一バッチ／連続確定）が来たら、
+    // 古い項目を捨てる代わりに末尾の既存項目へ連結する。既読登録済みの
+    // ブロックを捨てると二度と読まれないため、捨てるのは連結できない
+    // 場合だけにし、その場合は診断ログに残す。
     private static final class QueuedBlock {
         String text;
         int top;          // 画面上の上端Y（不明なら Integer.MAX_VALUE）
         long firstSeenMs; // 成長チェーンの初出
         long enqueuedMs;  // キュー投入時刻（順序待ちの上限判定用）
         long seq;         // 同条件時の安定順序
+        String kind = ""; // 対象種別（Muse / LINE）。順序待ち判定用
+        long batch;       // 同時検出バッチ番号（バッチ内はY順）
         String boundsLabel = ""; // 診断用位置（L/R/中心）
+        boolean media;    // LINEメディアのラベル（本文への連結対象外）
     }
     private final ArrayList<QueuedBlock> pendingAutoQueue = new ArrayList<>();
     private long autoQueueSeq = 0;
+    // 直近にキューへ入れた項目。末尾がこれと同一なら「連続確定」とみなし、
+    // バッチ番号が切り替わっていても同じ返信の続きとして連結できる。
+    private QueuedBlock lastEnqueuedBlock;
     private long lastOrderHoldDiagAtMs = 0;
     // 上のブロックが安定確認待ちの間、下のブロックの再生開始を待つ上限。
     // これを超えたら順序より読み漏らし回避を優先して再生する。
@@ -266,15 +305,55 @@ public class SelectionReadService extends AccessibilityService {
         long detectedMs;   // この形を最初に検出した時刻（所要時間診断用）
         long lastSeenMs;
         int sightings;
+        String kind = ""; // 対象種別（Muse / LINE）
         int top = Integer.MAX_VALUE; // 画面上の上端Y（順序判定用）
+        boolean media;    // LINEメディア（画像/スタンプ等）のラベル読み
     }
     // 安定確認を通過したブロック（表示順ソート用の位置・初出付き）
     private static final class ReadyBlock {
         String text;
         int top = Integer.MAX_VALUE;
         long firstSeenMs;
+        String kind = ""; // 対象種別（Muse / LINE）
+        long batch;
         String boundsLabel = ""; // 診断用位置（L/R/中心）
+        boolean media;    // LINEメディア（画像/スタンプ等）のラベル読み
     }
+    // 同一バッチとみなす初出時刻の幅。LINEの未読はトーク表示時に
+    // まとめて現れるが、描画・安定確認の都合で検出が数百ms〜秒単位で
+    // ずれる。初出時刻を第一キーにすると、先に検出された最下部の
+    // 新着から読んでしまう（下→上）ため、バッチ内ではY座標（上→下、
+    // 時系列）を優先する。
+    private static final long AUTO_BATCH_WINDOW_MS = 3000;
+    // LINEはキュー投入後この時間だけ開始を待ってバッチを集める
+    // （上の未読が少し遅れて検出されても順序に入れられるように）。
+    private static final long AUTO_LINE_COLLECT_MS = 600;
+
+    // バッチ番号の採番状態。直近の確定から窓内に確定したブロックは
+    // 同じバッチとしてY座標順に読む（境界で割れないよう状態で持つ）。
+    private long currentBatch = 0;
+    private long currentBatchLastMs = 0;
+    private String currentBatchKind = "";
+
+    /** 確定ブロックにバッチ番号を割り当てる。 */
+    private long assignBatch(String kind, long now) {
+        if (!kind.equals(currentBatchKind)
+                || now - currentBatchLastMs > AUTO_BATCH_WINDOW_MS) {
+            currentBatch++;
+            currentBatchKind = kind;
+        }
+        currentBatchLastMs = now;
+        return currentBatch;
+    }
+
+    /** 表示順比較: バッチ→Y座標（上→下）→初出。 */
+    private static int compareBatchOrder(long aBatch, long aFirst, int aTop,
+                                         long bBatch, long bFirst, int bTop) {
+        if (aBatch != bBatch) return Long.compare(aBatch, bBatch);
+        if (aTop != bTop) return Integer.compare(aTop, bTop);
+        return Long.compare(aFirst, bFirst);
+    }
+
     private final LinkedHashMap<String, PendingBlock> pendingBlocks = new LinkedHashMap<>();
     // 候補ブロックとその画面上の位置・送信者ヒント（自分の発言の除外判定用）
     private static final class BlockInfo {
@@ -285,6 +364,24 @@ public class SelectionReadService extends AccessibilityService {
         List<Rect> ancestorBounds = new ArrayList<>();
         Rect ownBounds;   // 自分の発言判定に一致した bounds（診断用）
         String hint = ""; // 祖先ノードの contentDescription 等（送信者判定用）
+        // LINEメディア（画像/スタンプ等）用。mediaLabel が非nullなら
+        // text は読み上げラベル（「画像」等）、hashText は既読判定用の
+        // 署名（ラベルだけだと全メディアが同一ハッシュになるため）。
+        String mediaLabel;
+        String mediaReason = ""; // 判定根拠（診断用）
+        String hashText;         // 既読ハッシュの元文字列（nullなら text）
+        boolean quoteHint;       // 説明文に「返信」「リプライ」等がある
+        boolean ownQuoteHint;    // 自ノードの説明文に「返信」等がある
+        String viewId = "";      // 自ノードの viewId
+        boolean quoteViewId;     // 自分/祖先の viewId が reply/quote 系
+        boolean ownQuoteViewId;  // 自ノードの viewId が reply/quote 系
+        boolean quotePreview;    // 構造判定で引用プレビューとみなした
+        boolean combinedParent;  // 子ブロック複数を含む結合ブロック
+        String quoteStrippedFrom; // 構造判定で剥がした引用文（診断用）
+    }
+
+    private static String hashTextOf(BlockInfo info) {
+        return info.hashText != null ? info.hashText : info.text;
     }
     // 自分の発言判定（右寄せバブル）: 右端が画面右端近くにあり、左端が
     // 画面左寄りでなく、中心が右に寄っているもの。
@@ -310,10 +407,14 @@ public class SelectionReadService extends AccessibilityService {
     private int periodicSkipCounter = 0;
     private String lastPeriodicDiagKey;
     private long lastPeriodicDiagAtMs = 0;
-    // 次回スキャンは既読登録のみ。立つのはサービス再起動直後（初期値）と、
-    // スイッチをオンにした／対象パッケージ設定を変更した瞬間だけ。
+    // 次回スキャンは既読登録のみ。立つのはスイッチをオンにした／対象
+    // パッケージ設定を変更した瞬間と、既読履歴が空のまま初回読み込み
+    // したとき（loadSeenIfNeeded）だけ。サービス再起動直後に無条件で
+    // 立てると、履歴があるのに再起動後最初に見えた新着まで既読化して
+    // 読まれなくなるため、初期値は空にする。
     // アプリ切替では立てない（離れている間に届いた返信を既読化しないため）。
-    private boolean baselinePending = true;
+    private final java.util.HashSet<String> baselinePendingKinds =
+            new java.util.HashSet<>();
     private String lastWindowPackage;
     private boolean scanPending = false; // 予約済みスキャンがあるか（診断用）
     private long scanFirstScheduledAtMs = 0; // 最初の予約時刻（先延ばし上限用）
@@ -418,9 +519,17 @@ public class SelectionReadService extends AccessibilityService {
                     hideIndicator();
                 }
             }
-            if (AUTO_KEY.equals(key) || AUTO_PACKAGE_KEY.equals(key)) {
+            if (AUTO_KEY.equals(key) || AUTO_LINE_KEY.equals(key)
+                    || AUTO_PACKAGE_KEY.equals(key)) {
                 if (isAutoEnabled()) {
-                    baselinePending = true;
+                    // オンにした種別だけ初回既読登録する（他方は継続）
+                    if (AUTO_LINE_KEY.equals(key)) {
+                        if (prefs.getBoolean(AUTO_LINE_KEY, false)) {
+                            baselinePendingKinds.add(KIND_LINE);
+                        }
+                    } else if (prefs.getBoolean(AUTO_KEY, false)) {
+                        baselinePendingKinds.add(KIND_MUSE);
+                    }
                     baselineRetries = 0;
                     handler.post(() -> scanMuseWindow(true, false));
                     ensurePeriodic();
@@ -551,8 +660,34 @@ public class SelectionReadService extends AccessibilityService {
     // ---- Muse自動読み上げ（実験） ----
 
     private boolean isAutoEnabled() {
-        return getSharedPreferences(AUTO_PREFS, MODE_PRIVATE)
-                .getBoolean(AUTO_KEY, false);
+        android.content.SharedPreferences p =
+                getSharedPreferences(AUTO_PREFS, MODE_PRIVATE);
+        return p.getBoolean(AUTO_KEY, false) || p.getBoolean(AUTO_LINE_KEY, false);
+    }
+
+    /** パッケージの対象種別。対象外・該当スイッチオフなら null。 */
+    private String targetKind(String pkg) {
+        if (pkg == null || pkg.equals(getPackageName())) return null;
+        android.content.SharedPreferences p =
+                getSharedPreferences(AUTO_PREFS, MODE_PRIVATE);
+        String lower = pkg.toLowerCase(Locale.ROOT);
+        if (lower.equals(LINE_PACKAGE)) {
+            return p.getBoolean(AUTO_LINE_KEY, false) ? KIND_LINE : null;
+        }
+        if (!p.getBoolean(AUTO_KEY, false)) return null;
+        if (lower.equals(MUSE_PACKAGE) || lower.contains("muse")) return KIND_MUSE;
+        String manual = p.getString(AUTO_PACKAGE_KEY, "");
+        if (manual != null && !manual.trim().isEmpty()
+                && lower.contains(manual.trim().toLowerCase(Locale.ROOT))) {
+            return KIND_MUSE;
+        }
+        return null;
+    }
+
+    /** 既読ハッシュ。Museは従来形式のまま（既読履歴を壊さない）、
+     * LINEは接頭辞で分けて同文の衝突を避ける。 */
+    private String hashFor(String kind, String text) {
+        return KIND_LINE.equals(kind) ? hashOf("LINE\n" + text) : hashOf(text);
     }
 
     /**
@@ -561,25 +696,24 @@ public class SelectionReadService extends AccessibilityService {
      * アプリ（自アプリ除く）。
      */
     private boolean isMusePackage(String pkg) {
-        if (pkg == null || pkg.equals(getPackageName())) return false;
-        String lower = pkg.toLowerCase(Locale.ROOT);
-        if (lower.equals("com.facebook.aura")) return true;
-        if (lower.contains("muse")) return true;
-        String manual = getSharedPreferences(AUTO_PREFS, MODE_PRIVATE)
-                .getString(AUTO_PACKAGE_KEY, "");
-        return manual != null && !manual.trim().isEmpty()
-                && lower.contains(manual.trim().toLowerCase(Locale.ROOT));
+        return targetKind(pkg) != null;
     }
 
-    /** 診断記録: 時刻・パッケージ・イベント・判定結果・候補先頭30文字を保存。 */
+    /**
+     * 診断記録: 時刻・パッケージ・イベント・判定結果・候補先頭30文字を
+     * 診断画面用に保存する。Logcat には本文先頭を出さない（候補は
+     * 文字数だけ、判定結果に埋め込まれた引用・本文・説明文の先頭も伏せる）。
+     */
     private void diag(String pkg, String eventKind, String result, String candidate) {
         String time = new java.text.SimpleDateFormat("HH:mm:ss", Locale.US)
                 .format(new java.util.Date());
         StringBuilder sb = new StringBuilder();
-        sb.append(time).append(' ').append(pkg).append(' ')
+        sb.append(time).append(' ').append(appLabel(pkg)).append(' ')
                 .append(eventKind).append(' ').append(result);
+        int candidateChars = -1;
         if (candidate != null && !candidate.isEmpty()) {
             String flat = candidate.replaceAll("\\s+", " ").trim();
+            candidateChars = flat.length();
             sb.append(" [").append(flat.length()).append("字] ")
                     .append(flat.substring(0, Math.min(30, flat.length())));
         }
@@ -592,7 +726,20 @@ public class SelectionReadService extends AccessibilityService {
             log.append('\n').append(lines[i]);
         }
         p.edit().putString(DIAG_LOG_KEY, log.toString()).apply();
-        Log.i(TAG, "auto-diag " + sb);
+        String logResult = result == null ? ""
+                : result.replaceAll("「[^」]*」", "「…」")
+                        .replaceAll("説明文:[^)]*", "説明文:…");
+        Log.i(TAG, "auto-diag " + time + ' ' + appLabel(pkg) + ' '
+                + eventKind + ' ' + logResult
+                + (candidateChars >= 0 ? " [" + candidateChars + "字]" : ""));
+    }
+
+    /** 診断用の対象アプリ名（例: [LINE] jp.naver.line.android）。 */
+    private String appLabel(String pkg) {
+        if (pkg == null) return "null";
+        if (pkg.equalsIgnoreCase(LINE_PACKAGE)) return "[LINE] " + pkg;
+        if (pkg.equalsIgnoreCase(MUSE_PACKAGE)) return "[Muse] " + pkg;
+        return pkg;
     }
 
     /** 頻発する「対象外／スイッチオフ」はパッケージ変化時か10秒に1回だけ記録。 */
@@ -612,7 +759,7 @@ public class SelectionReadService extends AccessibilityService {
     private void scheduleAutoScan(long delayMs) {
         if (!isAutoEnabled()) return;
         // 既読登録はここでは行わない。baselinePending が立っている場合
-        // （再起動直後・スイッチオン・対象設定変更の直後）だけ、
+        // （既読履歴が空の初回・スイッチオン・対象設定変更の直後）だけ、
         // スキャン側で初回として既読登録のみになる。
         long nowMs = System.currentTimeMillis();
         if (scanPending && delayMs == AUTO_DEBOUNCE_MS
@@ -702,7 +849,7 @@ public class SelectionReadService extends AccessibilityService {
                 if (now - pb.firstSeenMs <= AUTO_STALL_MS) continue;
                 it.remove();
                 if (seenHashes.contains(e.getKey())
-                        || isCoveredByRecentRead(pb.text)) {
+                        || (!pb.media && isCoveredByRecentRead(pb.text))) {
                     diag(lastWindowPackage, "watchdog",
                             "安定確認待ちを破棄(既読/包含 " 
                                     + ((now - pb.firstSeenMs) / 1000) + "秒)", pb.text);
@@ -715,8 +862,11 @@ public class SelectionReadService extends AccessibilityService {
                 qb.firstSeenMs = pb.firstSeenMs;
                 qb.enqueuedMs = now;
                 qb.seq = autoQueueSeq++;
-                pendingAutoQueue.add(qb);
-                rememberReadText(pb.text);
+                qb.kind = pb.kind;
+                qb.batch = assignBatch(pb.kind, now);
+                qb.media = pb.media;
+                enqueueQueued(qb, lastWindowPackage, "watchdog");
+                if (!pb.media) rememberReadText(pb.text);
                 enqueued = true;
                 diag(lastWindowPackage, "watchdog",
                         "安定確認待ちを強制確定(" 
@@ -724,13 +874,7 @@ public class SelectionReadService extends AccessibilityService {
                                 + timeLabel(lastScanAtMs) + ")", pb.text);
             }
             if (enqueued) {
-                pendingAutoQueue.sort(Comparator
-                        .comparingLong((QueuedBlock q) -> q.firstSeenMs)
-                        .thenComparingInt(q -> q.top)
-                        .thenComparingLong(q -> q.seq));
-                while (pendingAutoQueue.size() > AUTO_QUEUE_MAX) {
-                    pendingAutoQueue.remove(0);
-                }
+                // 並び替え・上限処理（末尾連結／破棄診断）は enqueueQueued 済み
                 persistSeen();
             }
         }
@@ -819,9 +963,18 @@ public class SelectionReadService extends AccessibilityService {
         seenLoaded = true;
         seenGeneration = gen;
         seenDirty = false;
+        if (!cleared && seenHashes.isEmpty()) {
+            // 永続化された既読履歴が空の場合だけ本当の初回として、
+            // 表示中の過去ログを既読登録のみにする。履歴があれば
+            // サービス再起動後でも初回扱いせず、最初に見えた新着を読む。
+            // （スイッチオンで明示的に立てた初回扱いはここでは消さない）
+            baselinePendingKinds.add(KIND_MUSE);
+            baselinePendingKinds.add(KIND_LINE);
+        }
         if (cleared) {
             // クリア直後は表示中ブロックを既読登録し直して読み直しを防ぐ
-            baselinePending = true;
+            baselinePendingKinds.add(KIND_MUSE);
+            baselinePendingKinds.add(KIND_LINE);
             baselineRetries = 0;
             pendingBlocks.clear();
             diag(lastWindowPackage, "scan",
@@ -890,11 +1043,33 @@ public class SelectionReadService extends AccessibilityService {
         try {
             CharSequence pkgCs = root.getPackageName();
             String pkg = pkgCs != null ? pkgCs.toString() : null;
+            String kind = targetKind(pkg);
+            if (kind == null) return;
+            boolean isLine = KIND_LINE.equals(kind);
             if (!periodic) {
                 diag(pkg, "scan", baselineOnly ? "スキャン実行(既読登録)" : "スキャン実行", null);
             }
             LinkedHashMap<String, BlockInfo> blocks = new LinkedHashMap<>();
-            collectBlocks(root, 0, blocks, new int[]{0}, "");
+            collectBlocks(root, 0, blocks, new int[]{0}, "", isLine ? 2 : AUTO_MIN_CHARS, isLine);
+            if (isLine) {
+                // 包含除去で子ノード（引用プレビュー・返信本文）が結合
+                // ブロックに吸収される前に、構造で引用を特定する。
+                // あわせて子ブロック本文を既出として記録しておく
+                // （結合ブロックだけ残っても剥がせるように）。
+                markLineQuoteStructure(blocks);
+                currentLineScanSeq++;
+                long recordNow = System.currentTimeMillis();
+                for (BlockInfo b : blocks.values()) {
+                    if (b.mediaLabel != null || b.quotePreview
+                            || b.combinedParent) continue;
+                    String clean = cleanLineForReading(b.text);
+                    if (clean.length() >= 2 && lineUiReason(clean) == null) {
+                        recordLineText(clean, recordNow,
+                                b.bounds != null ? b.bounds.top
+                                        : Integer.MAX_VALUE);
+                    }
+                }
+            }
             List<BlockInfo> kept = dropContained(blocks);
             // 定期スキャンの間引き判定用に候補集合の署名を更新する。
             // イベントスキャンでも更新し、間引きが新規出現を見逃さない
@@ -902,7 +1077,7 @@ public class SelectionReadService extends AccessibilityService {
             // 必ず変わり、unchanged がリセットされて通常頻度に戻る）。
             {
                 StringBuilder sig = new StringBuilder();
-                for (BlockInfo b : kept) sig.append(hashOf(b.text)).append(',');
+                for (BlockInfo b : kept) sig.append(hashFor(kind, hashTextOf(b))).append(',');
                 if (sig.toString().equals(lastScanSignature)) {
                     if (periodic) unchangedPeriodicCount++;
                 } else {
@@ -918,13 +1093,23 @@ public class SelectionReadService extends AccessibilityService {
                     : getResources().getDisplayMetrics().heightPixels;
             long now = System.currentTimeMillis();
 
-            if (baselineOnly || baselinePending) {
-                // 初回（再起動直後・スイッチオン・対象設定変更直後）:
+            if (baselinePendingKinds.contains(kind)) {
+                // 初回（既読履歴が空・スイッチオン・対象設定変更直後）:
                 // その時点の表示を既読登録のみ
-                for (BlockInfo block : kept) markSeen(hashOf(block.text));
+                for (BlockInfo block : kept) {
+                    String h = hashFor(kind, hashTextOf(block));
+                    markSeen(h);
+                    if (block.mediaLabel != null) mediaSeenAtMs.put(h, now);
+                    if (isLine && block.mediaLabel == null
+                            && !block.quotePreview && !block.combinedParent) {
+                        recordLineText(cleanLineForReading(block.text), now,
+                                block.bounds != null ? block.bounds.top
+                                        : Integer.MAX_VALUE);
+                    }
+                }
                 trimSeen();
                 pendingBlocks.clear();
-                baselinePending = false;
+                baselinePendingKinds.remove(kind);
                 baselineRetries = 0;
                 diag(pkg, "scan", "既読登録(初回) ブロック" + kept.size() + "件",
                         kept.isEmpty() ? null : kept.get(0).text);
@@ -942,9 +1127,15 @@ public class SelectionReadService extends AccessibilityService {
                 String rawBlock = info.text;
                 // URLとリンクプレビュー部分を除いた本文を読む。
                 // ハッシュは原文で取り、既読判定を安定させる。
-                String block = cleanForReading(rawBlock);
-                String hash = hashOf(rawBlock);
-                if (block.length() < 5) {
+                boolean isMedia = info.mediaLabel != null;
+                String block = isMedia ? info.mediaLabel
+                        : isLine ? cleanLineForReading(rawBlock)
+                        : cleanForReading(rawBlock);
+                String hash = hashFor(kind, hashTextOf(info));
+                // LINE本文の既出記録は包含除去前の子ブロック単位で
+                // 済ませてある（結合ブロックを記録すると引用判定が
+                // 自分自身に当たって効かなくなるため）。
+                if (block.length() < (isLine ? 2 : 5)) {
                     if (!seenHashes.contains(hash)) {
                         markSeen(hash);
                         diag(pkg, periodic ? "periodic" : "scan",
@@ -953,6 +1144,22 @@ public class SelectionReadService extends AccessibilityService {
                     }
                     pendingBlocks.remove(hash);
                     continue;
+                }
+                if (seenHashes.contains(hash) && isMedia) {
+                    // 同じ署名のメディアが一定時間後に画面下部で再検出
+                    // されたら、再送された新しいものとして読み直す
+                    // （同じ大きさのスタンプ連続送信対策）。
+                    Long seenAt = mediaSeenAtMs.get(hash);
+                    float mcy = centerYRatio(info, screenHeight);
+                    if (seenAt != null && now - seenAt > AUTO_MEDIA_REPEAT_MS
+                            && mcy >= 0.55f) {
+                        seenHashes.remove(hash);
+                        seenDirty = true;
+                        diag(pkg, periodic ? "periodic" : "scan",
+                                "メディア再送として読む(" + info.mediaReason
+                                        + " " + boundsYLabel(info, screenHeight) + ")",
+                                block);
+                    }
                 }
                 if (seenHashes.contains(hash)) {
                     // 過去ログとして既読登録した直後（10秒以内）に、画面
@@ -977,10 +1184,34 @@ public class SelectionReadService extends AccessibilityService {
                         continue;
                     }
                 }
+                // LINEリプライの引用部分（元メッセージのプレビュー）は
+                // 除外し、返信本文だけ読む。引用だけのブロックは読まない。
+                if (isLine && !isMedia) {
+                    String stripped = stripLineQuote(block, info, now);
+                    if (stripped == null) {
+                        markSeen(hash);
+                        pendingBlocks.remove(hash);
+                        diag(pkg, periodic ? "periodic" : "scan",
+                                "引用プレビューとして除外 " + lastQuoteDiag,
+                                block);
+                        continue;
+                    }
+                    if (!stripped.equals(block)
+                            || info.quoteStrippedFrom != null) {
+                        diag(pkg, periodic ? "periodic" : "scan",
+                                "引用部分を除外して読む " + lastQuoteDiag,
+                                block);
+                        block = stripped;
+                    }
+                }
                 // 添付/ダウンロードカードのUI文言（ファイル名・保存通知・
                 // サイズ表記）は読まずに既読登録する。本文中にファイル名が
                 // 含まれる通常の返信は、ブロック全体がカード文言でない限り読む。
-                String cardReason = cardUiReason(block);
+                // メディアのラベル（「スタンプ」等）はカード文言除外の
+                // 対象にしない（ラベル自体が定型文言と一致するため）。
+                String cardReason = isMedia ? null
+                        : isLine ? lineUiReason(block) : null;
+                if (cardReason == null && !isMedia) cardReason = cardUiReason(block);
                 if (cardReason != null) {
                     markSeen(hash);
                     pendingBlocks.remove(hash);
@@ -989,7 +1220,7 @@ public class SelectionReadService extends AccessibilityService {
                     continue;
                 }
                 // 自分の発言（右寄せバブル）は読まずに既読登録する
-                if (!readOwn && isOwnMessage(info, screenWidth)) {
+                if (!readOwn && isOwnMessage(info, screenWidth, kind)) {
                     markSeen(hash);
                     pendingBlocks.remove(hash);
                     ownExcluded++;
@@ -997,8 +1228,9 @@ public class SelectionReadService extends AccessibilityService {
                             "自分の発言として除外 " + boundsLabel(info, screenWidth), block);
                     continue;
                 }
-                // 直近に読んだ本文に包含される（部分再表示）なら既読扱い
-                if (isCoveredByRecentRead(block)) {
+                // 直近に読んだ本文に包含される（部分再表示）なら既読扱い。
+                // メディアのラベルは短く通常文に含まれやすいので対象外。
+                if (!isMedia && isCoveredByRecentRead(block)) {
                     markSeen(hash);
                     pendingBlocks.remove(hash);
                     continue;
@@ -1008,7 +1240,8 @@ public class SelectionReadService extends AccessibilityService {
                 // 読まない。下方向スクロール直後・画面下部寄りの初出は
                 // 新着として読む。安定確認待ち／その成長形も除外しない
                 // （isScrollRevealedPast 内で判定）。
-                if (!pendingBlocks.containsKey(hash) && !hasPendingPrefix(block)
+                if (!pendingBlocks.containsKey(hash)
+                        && (isMedia || !hasPendingPrefix(block))
                         && isScrollRevealedPast(info, screenHeight, now)) {
                     markSeen(hash);
                     pastExcludedAtMs.put(hash, now);
@@ -1027,7 +1260,10 @@ public class SelectionReadService extends AccessibilityService {
                 if (pb == null) {
                     pb = new PendingBlock();
                     pb.text = block;
-                    pb.firstSeenMs = inheritFirstSeen(block, now);
+                    pb.kind = kind;
+                    pb.media = isMedia;
+                    // メディアのラベルは接頭辞関係で誤って引き継がない
+                    pb.firstSeenMs = isMedia ? now : inheritFirstSeen(block, now);
                     pb.sightings = 0;
                     pendingBlocks.put(hash, pb);
                 }
@@ -1048,11 +1284,20 @@ public class SelectionReadService extends AccessibilityService {
                 if (stable || capped) {
                     ReadyBlock rb = new ReadyBlock();
                     rb.text = block;
+                    rb.kind = kind;
+                    rb.media = isMedia;
+                    rb.batch = assignBatch(kind, now);
                     rb.top = pb.top;
                     rb.firstSeenMs = pb.firstSeenMs;
                     rb.boundsLabel = boundsLabel(info, screenWidth);
                     ready.add(rb);
                     markSeen(hash);
+                    if (isMedia) {
+                        mediaSeenAtMs.put(hash, now);
+                        diag(pkg, periodic ? "periodic" : "scan",
+                                "メディアとして読む(" + info.mediaReason + " "
+                                        + rb.boundsLabel + ")", block);
+                    }
                     pendingBlocks.remove(hash);
                     if (capped && !stable) {
                         diag(pkg, periodic ? "periodic" : "scan",
@@ -1094,17 +1339,26 @@ public class SelectionReadService extends AccessibilityService {
 
             // 表示順（上→下）に並べ替える。添付カードを挟んで前後に
             // テキストがある場合も、Y座標順なら自然に上から読める。
-            ready.sort(Comparator
-                    .comparingLong((ReadyBlock r) -> r.firstSeenMs)
-                    .thenComparingInt(r -> r.top));
-            // 上限打ち切りで部分を読んだ後の完成形は差分だけ読む
+            ready.sort((a, b) -> compareBatchOrder(
+                    a.batch, a.firstSeenMs, a.top,
+                    b.batch, b.firstSeenMs, b.top));
+            // 部分を読んだ後の完成形は差分だけ読む。差分が4000字を
+            // 超えても残りを捨てず、キュー投入時に分割して積む
+            // （enqueueQueued）。全文を直近本文に記録しても残りが
+            // キューに残るので、既読部分として消えることはない。
             List<ReadyBlock> toRead = new ArrayList<>();
             for (ReadyBlock rb : ready) {
+                if (rb.media) {
+                    // ラベルは差分計算・直近本文記録の対象にしない
+                    toRead.add(rb);
+                    continue;
+                }
                 String diff = diffFromRecentRead(rb.text);
                 if (!diff.trim().isEmpty()) {
                     ReadyBlock d = new ReadyBlock();
-                    d.text = diff.length() > AUTO_MAX_CHARS
-                            ? diff.substring(0, AUTO_MAX_CHARS) : diff;
+                    d.text = diff;
+                    d.kind = rb.kind;
+                    d.batch = rb.batch;
                     d.top = rb.top;
                     d.firstSeenMs = rb.firstSeenMs;
                     d.boundsLabel = rb.boundsLabel;
@@ -1112,15 +1366,17 @@ public class SelectionReadService extends AccessibilityService {
                 }
                 rememberReadText(rb.text);
             }
-            String kind = periodic ? "periodic" : "scan";
+            String diagKind = periodic ? "periodic" : "scan";
             if (toRead.isEmpty()) {
-                diag(pkg, kind, "既読部分のみで省略", ready.get(0).text);
+                diag(pkg, diagKind, "既読部分のみで省略", ready.get(0).text);
                 if (unstable > 0) scheduleAutoScan(AUTO_CONFIRM_MS);
                 return;
             }
             // ブロック単位で待ち行列へ表示順に挿入する。再生中のものは
             // 止めない。上のブロックが安定確認待ちなら、下のブロックの
             // 再生開始は tryStartQueuedAutoRead 側で少し待つ。
+            // 4000字超の分割・上限時の末尾連結・破棄診断は enqueueQueued。
+            int merged = 0;
             for (ReadyBlock rb : toRead) {
                 QueuedBlock qb = new QueuedBlock();
                 qb.text = rb.text;
@@ -1128,18 +1384,21 @@ public class SelectionReadService extends AccessibilityService {
                 qb.firstSeenMs = rb.firstSeenMs;
                 qb.enqueuedMs = now;
                 qb.seq = autoQueueSeq++;
+                qb.kind = rb.kind;
+                qb.batch = rb.batch;
                 qb.boundsLabel = rb.boundsLabel;
-                pendingAutoQueue.add(qb);
+                qb.media = rb.media;
+                merged += enqueueQueued(qb, pkg, diagKind);
             }
-            pendingAutoQueue.sort(Comparator
-                    .comparingLong((QueuedBlock q) -> q.firstSeenMs)
-                    .thenComparingInt(q -> q.top)
-                    .thenComparingLong(q -> q.seq));
-            while (pendingAutoQueue.size() > AUTO_QUEUE_MAX) {
-                pendingAutoQueue.remove(0); // 上限超過は古い方を落とす
+            if (merged > 0) {
+                diag(pkg, diagKind,
+                        "キュー上限のため続きを末尾に連結(" + merged + "件)",
+                        toRead.get(0).text);
             }
+            diag(pkg, diagKind, "キュー順序 " + queueOrderLabel(),
+                    toRead.get(0).text);
             if (player != null && player.isPlaying()) {
-                diag(pkg, kind, "キュー(" + pendingAutoQueue.size() + "件)",
+                diag(pkg, diagKind, "キュー(" + pendingAutoQueue.size() + "件)",
                         toRead.get(0).text);
             } else {
                 tryStartQueuedAutoRead();
@@ -1156,36 +1415,244 @@ public class SelectionReadService extends AccessibilityService {
      * 表記・進行中ステータスの場合だけ除外し、本文中にそれらを含む
      * 通常の返信文は除外しない。
      */
+    private static boolean isJapaneseChar(char c) {
+        return (c >= 'ぁ' && c <= 'ん') || (c >= 'ァ' && c <= 'ヶ')
+                || (c >= '一' && c <= '鿿') || c == '々';
+    }
+
+    /**
+     * 日本語の文らしいか。句点・感嘆符等で終わる文、読点を含む文、
+     * 述語らしい終わり方の文を文とみなす。プレビューカードの
+     * タイトル（名詞句）とは区別し、文が続く場合は切り落とさない。
+     */
+    private static boolean hasJapaneseSentence(String s) {
+        boolean japanese = false;
+        boolean hiragana = false;
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (isJapaneseChar(c)) japanese = true;
+            if (c >= 'ぁ' && c <= 'ん') hiragana = true;
+            if (japanese && "。！？!?".indexOf(c) >= 0) return true;
+        }
+        if (hiragana && s.contains("、")) return true;
+        String t = s.trim();
+        return hiragana && (t.endsWith("のだ") || t.endsWith("です")
+                || t.endsWith("ます") || t.endsWith("してほしい")
+                || t.endsWith("ください") || t.endsWith("である")
+                || t.endsWith("だった") || t.endsWith("している")
+                || t.endsWith("する") || t.endsWith("した")
+                || t.endsWith("ある") || t.endsWith("いる")
+                || t.endsWith("ので") || t.endsWith("から")
+                || t.endsWith("けど") || t.endsWith("だよ")
+                || t.endsWith("だね") || t.endsWith("よ")
+                || t.endsWith("ね"));
+    }
+
+    /** 助詞を含むか（文の断片らしく、プレビューのタイトルらしくない）。 */
+    private static boolean hasSentenceParticle(String s) {
+        for (int i = 0; i < s.length(); i++) {
+            if ("はがをにへとでも".indexOf(s.charAt(i)) >= 0) return true;
+        }
+        return false;
+    }
+
+    /**
+     * マーカー直後が助詞・句読点なら、文中で使われている語
+     * （例:「github.comの設定」「New Releaseを確認」）であり、
+     * プレビューカードの並びではない。
+     */
+    private static boolean markerUsedInSentence(String t, int markerEnd) {
+        return markerEnd < t.length()
+                && "のはがをにへとでもや、。！？".indexOf(t.charAt(markerEnd)) >= 0;
+    }
+
+    /** マーカーから末尾までがリンクプレビューらしい並びか。 */
+    private static boolean isPreviewSuffix(String marker, String suffix) {
+        String s = suffix.trim();
+        String lower = s.toLowerCase(Locale.ROOT);
+        if ("New Release".equals(marker)) {
+            return s.equals(marker)
+                    || s.matches("(?s)New Release\\s+v?\\d[^\\s]*(\\s+.*)?")
+                    || lower.endsWith("github.com");
+        }
+        if ("Contributor".equals(marker)) {
+            return s.equals(marker)
+                    || s.matches("(?s)Contributor\\s+[A-Za-z0-9_.\\-]+(\\s+github\\.com)?")
+                    || lower.endsWith("github.com");
+        }
+        // github.com 単体、または後ろにプレビューの見出しが続く並び
+        return lower.equals("github.com")
+                || s.matches("(?is)github\\.com\\s+(New Release|Contributor)\\b.*");
+    }
+
+    /**
+     * プレビューカードらしい末尾の開始位置を返す（無ければ -1）。
+     * マーカーを含むだけで切らず、後ろに日本語文が続く場合・文中で
+     * 使われている場合・URLの一部である場合は切らない。
+     * 例:「原因が分かったのだ。github.comの設定が古かったので、…」
+     * は全文残し、「…なのだ。New Release v0.5.0 … github.com」は
+     * New Release 以降を切り落とす。
+     */
+    private static int findPreviewCut(String t) {
+        String[] markers = {"New Release", "Contributor", "github.com"};
+        String lower = t.toLowerCase(Locale.ROOT);
+        int pos = 0;
+        while (pos < t.length()) {
+            int idx = -1;
+            String marker = null;
+            for (String m : markers) {
+                int found = "github.com".equals(m)
+                        ? lower.indexOf(m, pos) : t.indexOf(m, pos);
+                if (found >= 0 && (idx < 0 || found < idx)) {
+                    idx = found;
+                    marker = m;
+                }
+            }
+            if (idx < 0 || marker == null) return -1;
+            int end = idx + marker.length();
+            pos = end;
+            if (idx == 0) continue; // 先頭は全体判定（cardUiReason）に任せる
+            char before = t.charAt(idx - 1);
+            // 空白・句点等の区切りで始まらないものは、文やURLに
+            // 埋め込まれた語（例: https://github.com/…）として切らない
+            if (!Character.isWhitespace(before)
+                    && "。！？」』）)】".indexOf(before) < 0) {
+                continue;
+            }
+            if (markerUsedInSentence(t, end)) continue;
+            // 前が文らしくない（「v0.6.4 New Release」のような
+            // プレビュー見出しだけの並び）場合は、ここで切って
+            // 見出しの一部だけ読む形にしない。全体判定に任せる。
+            String prefix = t.substring(0, idx)
+                    .replaceAll("(?i)https?://\\S+", " ")
+                    .replaceAll("(?i)www\\.\\S+", " ");
+            if (!prefix.contains("。") && !prefix.contains("！")
+                    && !prefix.contains("？") && !prefix.contains(". ")
+                    && !hasJapaneseSentence(prefix)) {
+                continue;
+            }
+            String suffix = t.substring(idx);
+            if (hasJapaneseSentence(suffix.substring(marker.length()))) continue;
+            if (!isPreviewSuffix(marker, suffix)) continue;
+            if ("github.com".equals(marker)
+                    && suffix.trim().equalsIgnoreCase("github.com")) {
+                // 末尾のドメインだけの場合は、直前の区切り以降が
+                // バージョン・リポジトリ名等のプレビューらしい並び
+                // ならその区切りから切り、文の断片（「詳細は
+                // github.com」等）なら切らない。それ以外は従来どおり
+                // ドメイン表記だけを落とす。
+                int segmentStart = Math.max(
+                        Math.max(t.lastIndexOf('。', idx - 1),
+                                t.lastIndexOf('！', idx - 1)),
+                        t.lastIndexOf('？', idx - 1)) + 1;
+                while (segmentStart < idx
+                        && Character.isWhitespace(t.charAt(segmentStart))) {
+                    segmentStart++;
+                }
+                String segment = t.substring(segmentStart, idx).trim();
+                if (segment.isEmpty()) return idx;
+                boolean previewSegment = segment.contains("/")
+                        || segment.contains("New Release")
+                        || segment.contains("Contributor")
+                        || segment.matches("(?s).*\\bv?\\d+\\.\\d+.*");
+                if (previewSegment && segmentStart > 0) return segmentStart;
+                if (!previewSegment && hasSentenceParticle(segment)) continue;
+                return idx;
+            }
+            return idx;
+        }
+        return -1;
+    }
+
+    /**
+     * ブロック全体がリンクプレビューカードだけか。句点が無くても、
+     * マーカーを含む普通の文（「New Releaseを確認してほしい」
+     * 「github.comの設定が古い」等）は全体除外しない。
+     */
+    private static boolean isPreviewOnlyBlock(String t) {
+        if (hasJapaneseSentence(t)) return false;
+        String[] markers = {"New Release", "Contributor", "github.com"};
+        String lower = t.toLowerCase(Locale.ROOT);
+        for (String marker : markers) {
+            int from = 0;
+            while (true) {
+                int idx = "github.com".equals(marker)
+                        ? lower.indexOf(marker, from) : t.indexOf(marker, from);
+                if (idx < 0) break;
+                if (markerUsedInSentence(t, idx + marker.length())) return false;
+                from = idx + marker.length();
+            }
+        }
+        if (t.equals("New Release") || t.equals("Contributor")
+                || lower.equals("github.com")) {
+            return true;
+        }
+        if ((t.startsWith("New Release ") || t.startsWith("Contributor "))
+                && isPreviewSuffix(
+                        t.startsWith("New Release") ? "New Release" : "Contributor", t)) {
+            return true;
+        }
+        if (lower.endsWith("github.com")) {
+            String before = t.substring(0, t.length() - "github.com".length()).trim();
+            if (before.isEmpty() || hasJapaneseSentence(before)) return false;
+            if (before.contains(" New Release") || before.contains(" Contributor")) {
+                return true;
+            }
+            return before.length() <= 160 && !hasSentenceParticle(before);
+        }
+        // 「v0.6.4 New Release」のように見出しが後ろにある並び
+        for (String marker : new String[]{"New Release", "Contributor"}) {
+            int idx = t.indexOf(" " + marker);
+            if (idx > 0) {
+                String before = t.substring(0, idx).trim();
+                if (before.length() <= 80 && !hasSentenceParticle(before)
+                        && isPreviewSuffix(marker, t.substring(idx + 1))) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
     /**
      * 読み上げ用にURLとリンクプレビュー部分を除去する。
      * 例:「Releaseも付けたのだ。 https://github.com/... APK付き…なのだ。
      * New Release v0.5.0 … github.com」→ 本文だけ残す。
-     * プレビューだけのブロックは空に近い文字列になる。
+     * 後ろに日本語文が続くマーカー（「github.comの設定が…」等）は
+     * 本文の一部として残す。
      */
     private String cleanForReading(String block) {
         String t = block;
-        // プレビューカードらしい末尾を切り落とす（本文の句点より後にある場合）
-        String[] markers = {"New Release", "Contributor", "github.com"};
-        for (String marker : markers) {
-            int idx = t.indexOf(marker);
-            if (idx > 0 && t.substring(0, idx).contains("。")) {
-                t = t.substring(0, idx);
-            }
-        }
+        int cut = findPreviewCut(t);
+        if (cut > 0) t = t.substring(0, cut);
         // URL除去
         t = t.replaceAll("(?i)https?://\\S+", " ");
         t = t.replaceAll("(?i)www\\.\\S+", " ");
-        // 末尾に残ったドメイン表記だけのトークンを除去
-        t = t.replaceAll("(?i)\\s+[\\w-]+\\.(com|jp|net|org|io|gg|dev|app)\\s*$", "");
+        // 末尾に残ったドメイン表記だけのトークンを除去。ただし
+        // 「詳細は github.com」のように文の目的語になっている
+        // github.com は残す。
+        java.util.regex.Matcher domain = java.util.regex.Pattern
+                .compile("(?i)\\s+([\\w-]+\\.(?:com|jp|net|org|io|gg|dev|app))\\s*$")
+                .matcher(t);
+        if (domain.find()) {
+            boolean keep = false;
+            if (domain.group(1).equalsIgnoreCase("github.com")) {
+                String prefix = t.substring(0, domain.start());
+                int segmentStart = Math.max(
+                        Math.max(prefix.lastIndexOf('。'), prefix.lastIndexOf('！')),
+                        prefix.lastIndexOf('？')) + 1;
+                keep = hasSentenceParticle(prefix.substring(segmentStart));
+            }
+            if (!keep) t = t.substring(0, domain.start());
+        }
         return t.replaceAll("\\s+", " ").trim();
     }
 
     private String cardUiReason(String block) {
         String t = block.trim();
-        // リンクプレビューカードだけのブロック（本文の句点なし）
-        if (!t.contains("。") && (t.contains("New Release")
-                || t.contains("Contributor")
-                || t.toLowerCase(Locale.ROOT).endsWith("github.com"))) {
+        // リンクプレビューカードだけのブロック。マーカーを含むだけの
+        // 普通の文（句点なし含む）は全体除外しない。
+        if (isPreviewOnlyBlock(t)) {
             return "リンクプレビュー";
         }
         // ライブワーク表示（例:「ずん / SelectionReadService を編集中」）。
@@ -1294,7 +1761,8 @@ public class SelectionReadService extends AccessibilityService {
         Iterator<Map.Entry<String, PendingBlock>> it = pendingBlocks.entrySet().iterator();
         while (it.hasNext()) {
             PendingBlock old = it.next().getValue();
-            if (block.startsWith(old.text) || old.text.startsWith(block)) {
+            if (!old.media
+                    && (block.startsWith(old.text) || old.text.startsWith(block))) {
                 first = Math.min(first, old.firstSeenMs);
                 it.remove();
             }
@@ -1374,16 +1842,19 @@ public class SelectionReadService extends AccessibilityService {
      * 再試行しても対象アプリでなければ既読登録は断念する。そのまま
      * baselinePending を持ち越すと、後で対象アプリへ切り替えたときに
      * その間に届いた新規返信まで既読化してしまうため。
-     * （サービス再起動直後の初回扱いは通常スキャン側で処理され、
+     * （既読履歴が空の場合の初回扱いは通常スキャン側で処理され、
      * ここでは消えない。）
      */
     private void retryBaseline(boolean baselineOnly) {
-        if (!baselineOnly || !baselinePending) return;
+        if (!baselineOnly || baselinePendingKinds.isEmpty()) return;
         if (baselineRetries < 5) {
             baselineRetries++;
             handler.postDelayed(() -> scanMuseWindow(true, false), 300);
         } else {
-            baselinePending = false;
+            // 対象アプリが前面に無いままなら断念する。次にそのアプリを
+            // 開いたときの通常スキャンで、既読に無いものは新規として
+            // 読まれる（過去ログはスクロール判定と既読で抑える）。
+            baselinePendingKinds.clear();
             baselineRetries = 0;
             diag(lastWindowPackage, "scan", "既読登録を断念(root対象外)", null);
         }
@@ -1404,6 +1875,121 @@ public class SelectionReadService extends AccessibilityService {
         }, "boibokun-warmup").start();
     }
 
+    /** 診断用: キューの読み順をY座標（top）の並びで表す。 */
+    private String queueOrderLabel() {
+        StringBuilder sb = new StringBuilder("[");
+        for (int i = 0; i < pendingAutoQueue.size(); i++) {
+            if (i > 0) sb.append(" -> ");
+            QueuedBlock q = pendingAutoQueue.get(i);
+            sb.append(q.kind).append("#").append(q.batch)
+                    .append(":top=").append(q.top);
+        }
+        return sb.append(']').toString();
+    }
+
+    private void sortPendingQueue() {
+        pendingAutoQueue.sort((a, b) -> {
+            int c = compareBatchOrder(a.batch, a.firstSeenMs, a.top,
+                    b.batch, b.firstSeenMs, b.top);
+            return c != 0 ? c : Long.compare(a.seq, b.seq);
+        });
+    }
+
+    /**
+     * 4000字を超える本文を、捨てずにキュー項目単位へ分割する。
+     * 上限近くに文末記号・改行があればそこで切り、文の途中で
+     * 切れる範囲を小さくする。無ければ上限で切る。
+     */
+    private List<String> splitForQueue(String text) {
+        List<String> chunks = new ArrayList<>();
+        int start = 0;
+        while (start < text.length()) {
+            while (start < text.length()
+                    && (text.charAt(start) == ' ' || text.charAt(start) == '\n')) {
+                start++;
+            }
+            if (start >= text.length()) break;
+            if (text.length() - start <= AUTO_MAX_CHARS) {
+                chunks.add(text.substring(start));
+                break;
+            }
+            int limit = start + AUTO_MAX_CHARS;
+            int end = limit;
+            int windowStart = limit - 500;
+            for (int i = limit - 1; i >= windowStart; i--) {
+                char c = text.charAt(i);
+                if ("。！？!?\n".indexOf(c) >= 0) {
+                    end = i + 1;
+                    while (end < limit
+                            && "」』）)】".indexOf(text.charAt(end)) >= 0) {
+                        end++;
+                    }
+                    break;
+                }
+            }
+            chunks.add(text.substring(start, end));
+            start = end;
+        }
+        if (chunks.isEmpty()) chunks.add(text);
+        return chunks;
+    }
+
+    /**
+     * キューへ積む。4000字超は分割して全て積む。上限（5件）に達して
+     * いる状態で同じ返信の続き（同一バッチ、または直前に積んだ末尾へ
+     * 続く連続確定）が来たら、古い項目を捨てず末尾の既存項目へ連結
+     * する（メディアラベルは連結しない）。連結できず上限超過で捨てる
+     * 場合は、既読登録済みで二度と読まれないことが分かるよう診断に
+     * 残す。連結した件数を返す。
+     */
+    private int enqueueQueued(QueuedBlock qb, String pkg, String diagKind) {
+        int merged = 0;
+        List<String> chunks = qb.media
+                ? java.util.Collections.singletonList(qb.text)
+                : splitForQueue(qb.text);
+        for (int i = 0; i < chunks.size(); i++) {
+            QueuedBlock item = qb;
+            if (i > 0) {
+                item = new QueuedBlock();
+                item.top = qb.top;
+                item.firstSeenMs = qb.firstSeenMs;
+                item.enqueuedMs = qb.enqueuedMs;
+                item.seq = autoQueueSeq++;
+                item.kind = qb.kind;
+                item.batch = qb.batch;
+                item.boundsLabel = qb.boundsLabel;
+                item.media = qb.media;
+            }
+            item.text = chunks.get(i);
+            if (pendingAutoQueue.size() >= AUTO_QUEUE_MAX) {
+                QueuedBlock tail = pendingAutoQueue.get(pendingAutoQueue.size() - 1);
+                boolean continuation = !item.media && !tail.media
+                        && item.kind.equals(tail.kind)
+                        && (item.batch == tail.batch || tail == lastEnqueuedBlock);
+                if (continuation) {
+                    // 改行でつなぐと再生側の文分割で境界として扱われる
+                    tail.text = tail.text.endsWith("\n") || tail.text.endsWith(" ")
+                            ? tail.text + item.text
+                            : tail.text + "\n" + item.text;
+                    lastEnqueuedBlock = tail;
+                    merged++;
+                    continue;
+                }
+            }
+            pendingAutoQueue.add(item);
+            sortPendingQueue();
+            lastEnqueuedBlock = item;
+            while (pendingAutoQueue.size() > AUTO_QUEUE_MAX) {
+                QueuedBlock dropped = pendingAutoQueue.remove(0);
+                diag(pkg, diagKind,
+                        "キュー上限で破棄(既読登録済みのため再読なし "
+                                + dropped.kind + "#" + dropped.batch + ")",
+                        dropped.text);
+            }
+        }
+        return merged;
+    }
+
     /**
      * 待ち行列の先頭（表示順で最上位）を再生開始する。
      * 先頭より上（小さいY）に安定確認待ちブロックがあり、その初出が
@@ -1416,9 +2002,22 @@ public class SelectionReadService extends AccessibilityService {
         if (player != null && player.isPlaying()) return;
         QueuedBlock head = pendingAutoQueue.get(0);
         long now = System.currentTimeMillis();
+        // LINEは投入直後の短時間だけ開始を待って未読バッチを集める。
+        // 上の未読が少し遅れて検出されても、Y順ソートで先に読める。
+        if (KIND_LINE.equals(head.kind)
+                && now - head.enqueuedMs < AUTO_LINE_COLLECT_MS) {
+            scheduleAutoScan(AUTO_CONFIRM_MS);
+            return;
+        }
         for (PendingBlock pb : pendingBlocks.values()) {
+            // LINEでは、上の未読が安定確認待ちなら初出の前後を問わず
+            // 待つ（検出が新着より遅れた古い未読を後回しにしない）。
+            boolean sameBatch = KIND_LINE.equals(head.kind)
+                    ? KIND_LINE.equals(pb.kind)
+                            && pb.firstSeenMs <= head.enqueuedMs + AUTO_BATCH_WINDOW_MS
+                    : pb.firstSeenMs <= head.firstSeenMs + 1000;
             if (pb.top < head.top
-                    && pb.firstSeenMs <= head.firstSeenMs + 1000
+                    && sameBatch
                     && now - head.enqueuedMs < AUTO_ORDER_HOLD_MAX_MS) {
                 if (now - lastOrderHoldDiagAtMs >= 2000) {
                     lastOrderHoldDiagAtMs = now;
@@ -1432,7 +2031,8 @@ public class SelectionReadService extends AccessibilityService {
         pendingAutoQueue.remove(0);
         long elapsed = now - head.firstSeenMs;
         diag(lastWindowPackage, "scan", "再生開始 初出から" + elapsed + "ms "
-                + head.boundsLabel, head.text);
+                + head.boundsLabel + " top=" + head.top
+                + " 残キュー " + queueOrderLabel(), head.text);
         startAutoRead(head.text);
     }
 
@@ -1460,13 +2060,16 @@ public class SelectionReadService extends AccessibilityService {
      */
     private void collectBlocks(AccessibilityNodeInfo node, int depth,
                                LinkedHashMap<String, BlockInfo> out, int[] budget,
-                               String ancestorHint) {
-        collectBlocks(node, depth, out, budget, ancestorHint, new ArrayList<>());
+                               String ancestorHint, int minChars, boolean isLine) {
+        collectBlocks(node, depth, out, budget, ancestorHint, new ArrayList<>(),
+                "", minChars, isLine);
     }
 
     private void collectBlocks(AccessibilityNodeInfo node, int depth,
                                LinkedHashMap<String, BlockInfo> out, int[] budget,
-                               String ancestorHint, List<Rect> ancestorBounds) {
+                               String ancestorHint, List<Rect> ancestorBounds,
+                               String ancestorViewIds,
+                               int minChars, boolean isLine) {
         if (node == null || depth > 40 || budget[0]++ > 2000) return;
         String hint = ancestorHint;
         Rect nodeBounds = new Rect();
@@ -1479,23 +2082,74 @@ public class SelectionReadService extends AccessibilityService {
             if (childAncestors.size() >= 8) break;
             childAncestors.add(r);
         }
+        String viewId = "";
+        try {
+            String vid = node.getViewIdResourceName();
+            if (vid != null) viewId = vid;
+        } catch (Exception ignored) {
+        }
+        String childViewIds = viewId.isEmpty() ? ancestorViewIds
+                : ancestorViewIds.isEmpty() ? viewId
+                : ancestorViewIds + " " + viewId;
         if (node.isVisibleToUser() && !node.isEditable() && !node.isPassword()) {
             // WebView/Compose系は text が空で contentDescription に本文がある
             // 場合があるため、長い方を採用する
             String text = flatten(node.getText());
             String desc = flatten(node.getContentDescription());
             String best = desc.length() > text.length() ? desc : text;
-            if (best.length() >= AUTO_MIN_CHARS && hasEnoughLetters(best)) {
+            // LINEのテキストなしメディア（画像/スタンプ等）はラベルで読む。
+            // キャプション等の本文があるノードは通常テキストとして扱う。
+            String[] media = isLine
+                    ? detectLineMedia(node, text, desc, nodeBounds) : null;
+            if (media != null) {
+                BlockInfo info = new BlockInfo();
+                info.text = media[0];
+                info.mediaLabel = media[0];
+                info.mediaReason = media[1];
+                info.bounds = nodeBounds.width() > 0 ? nodeBounds : null;
+                info.ancestorBounds = new ArrayList<>(ancestorBounds);
+                info.hint = ancestorHint;
+                info.hashText = mediaSignature(media[0], desc, node, nodeBounds);
+                BlockInfo prev = out.get(info.hashText);
+                if (prev == null || leftOf(info) < leftOf(prev)) {
+                    out.put(info.hashText, info);
+                }
+            } else if (best.length() >= minChars && hasEnoughLetters(best, minChars)) {
                 BlockInfo info = new BlockInfo();
                 info.text = best;
                 info.bounds = nodeBounds.width() > 0 ? nodeBounds : null;
                 info.ancestorBounds = new ArrayList<>(ancestorBounds);
                 info.hint = ancestorHint;
+                String quoteHay = (desc + " " + ancestorHint)
+                        .toLowerCase(Locale.ROOT);
+                info.quoteHint = quoteHay.contains("返信")
+                        || quoteHay.contains("リプライ")
+                        || quoteHay.contains("引用")
+                        || quoteHay.contains("reply");
+                String ownHay = desc.toLowerCase(Locale.ROOT);
+                info.ownQuoteHint = ownHay.contains("返信")
+                        || ownHay.contains("リプライ")
+                        || ownHay.contains("引用")
+                        || ownHay.contains("reply");
+                info.viewId = viewId;
+                String vidHay = (viewId + " " + ancestorViewIds)
+                        .toLowerCase(Locale.ROOT);
+                info.quoteViewId = vidHay.contains("reply")
+                        || vidHay.contains("quote")
+                        || vidHay.contains("reference")
+                        || vidHay.contains("original_message")
+                        || vidHay.contains("quoted");
+                String ownVid = viewId.toLowerCase(Locale.ROOT);
+                info.ownQuoteViewId = ownVid.contains("reply")
+                        || ownVid.contains("quote")
+                        || ownVid.contains("reference")
+                        || ownVid.contains("original_message")
+                        || ownVid.contains("quoted");
                 BlockInfo prev = out.get(best);
                 if (prev == null || leftOf(info) < leftOf(prev)) {
                     out.put(best, info);
                 }
-            } else if (!desc.isEmpty() && desc.length() < AUTO_MIN_CHARS) {
+            } else if (!desc.isEmpty() && desc.length() < Math.max(minChars, 20)) {
                 // 短い contentDescription は送信者ヒントの可能性があるので
                 // 子孫へ引き継ぐ（例: "You sent" のようなラベル）
                 hint = ancestorHint.isEmpty() ? desc : ancestorHint + " / " + desc;
@@ -1504,10 +2158,129 @@ public class SelectionReadService extends AccessibilityService {
         for (int i = 0; i < node.getChildCount(); i++) {
             AccessibilityNodeInfo child = node.getChild(i);
             if (child != null) {
-                collectBlocks(child, depth + 1, out, budget, hint, childAncestors);
+                collectBlocks(child, depth + 1, out, budget, hint, childAncestors,
+                        childViewIds, minChars, isLine);
                 child.recycle();
             }
         }
+    }
+
+    /**
+     * LINEのテキストなしメディア（画像/スタンプ/動画/ファイル等）を判定し、
+     * {読み上げラベル, 判定根拠} を返す。メディアでなければ null。
+     * 実機のノード構造は未確認のため、contentDescription・viewId・
+     * クラス名のパターンを広めに拾いつつ、バブルサイズに近い大きさの
+     * ノードだけを対象にしてアイコン・アバター等の誤検出を避ける。
+     * 本文テキストがあるノード（キャプション付き等）は対象外。
+     */
+    private String[] detectLineMedia(AccessibilityNodeInfo node, String text,
+                                     String desc, Rect bounds) {
+        // 本文らしいテキストがある場合は通常メッセージとして読む。
+        // ラベルそのもの（「写真」等）だけのテキストはメディア扱い可。
+        if (text.length() > 12) return null;
+        String className = node.getClassName() != null
+                ? node.getClassName().toString() : "";
+        String viewId = "";
+        try {
+            String vid = node.getViewIdResourceName();
+            if (vid != null) viewId = vid;
+        } catch (Exception ignored) {
+        }
+        String hay = (desc + " " + viewId).toLowerCase(Locale.ROOT);
+        // 通話系はメディアメッセージではない
+        if (hay.contains("通話") || hay.contains("call")) return null;
+        // 送信者アイコン等のプロフィール画像はメディアではない
+        if (desc.contains("プロフィール") || desc.contains("アイコン")
+                || hay.contains("profile")) return null;
+
+        String label = null;
+        String reason = null;
+        // 説明文が長い文（本文が説明文に入っている等）の場合は
+        // キーワード誤検出を避けるため、短い説明文か送信通知形だけ拾う。
+        boolean descUsable = desc.length() <= 30
+                || desc.contains("を送信しました") || desc.contains("が送信");
+        String[][] patterns = {
+                {"スタンプ", "stamp", "sticker", "スタンプ"},
+                {"ボイスメッセージ", "voice_message", "voicemessage",
+                        "ボイスメッセージ", "音声メッセージ"},
+                {"動画", "video", "movie", "動画"},
+                {"位置情報", "location", "位置情報"},
+                {"ファイル", "file", "ファイル"},
+                {"連絡先", "contact", "連絡先"},
+                {"画像", "photo", "image", "picture", "写真", "画像"},
+        };
+        for (String[] p : patterns) {
+            for (int i = 1; i < p.length; i++) {
+                String kw = p[i];
+                boolean inViewId = viewId.toLowerCase(Locale.ROOT).contains(kw);
+                boolean inDesc = descUsable
+                        && desc.toLowerCase(Locale.ROOT).contains(kw);
+                if (inViewId || inDesc) {
+                    label = p[0];
+                    reason = (inViewId ? "viewId:" : "説明文:")
+                            + (inViewId ? viewId : desc);
+                    break;
+                }
+            }
+            if (label != null) break;
+        }
+        boolean keywordHit = label != null;
+        if (label == null) {
+            // 説明文なしの大きなImageViewは画像バブルとみなす
+            // （スタンプは説明文/viewIdで拾える前提。拾えなければ画像と読む）。
+            boolean imageClass = className.endsWith("ImageView")
+                    || className.endsWith("ImageButton");
+            if (!imageClass || !text.isEmpty() || desc.length() > 12) return null;
+            label = "画像";
+            reason = "クラス:" + className
+                    + (desc.isEmpty() ? "" : " 説明文:" + desc);
+        }
+        if (!isMediaBubbleSize(bounds, keywordHit)) return null;
+        return new String[]{label, reason};
+    }
+
+    /**
+     * メディアバブルらしい大きさか。画面比で判定し、アイコン・
+     * アバター（小さい）、背景・全画面表示（大きすぎる）を除く。
+     * キーワード判定済みのものは少し緩める（ボイス/ファイルの
+     * 横長で低いバブル等）。
+     */
+    private boolean isMediaBubbleSize(Rect bounds, boolean keywordHit) {
+        if (bounds == null || bounds.width() <= 0 || bounds.height() <= 0) {
+            return false;
+        }
+        int sw = getResources().getDisplayMetrics().widthPixels;
+        int sh = getResources().getDisplayMetrics().heightPixels;
+        if (sw <= 0 || sh <= 0) return false;
+        float w = (float) bounds.width() / sw;
+        float h = (float) bounds.height() / sh;
+        float left = (float) bounds.left / sw;
+        float right = (float) bounds.right / sw;
+        float top = (float) bounds.top / sh;
+        float minW = keywordHit ? 0.12f : 0.16f;
+        float minH = keywordHit ? 0.035f : 0.05f;
+        return w >= minW && w <= 0.88f
+                && h >= minH && h <= 0.60f
+                && left >= 0.06f && right <= 0.995f
+                && top >= 0.03f;
+    }
+
+    /** メディアの既読署名。説明文・大きさ・左位置で区別する。 */
+    private String mediaSignature(String label, String desc,
+                                  AccessibilityNodeInfo node, Rect bounds) {
+        int sw = getResources().getDisplayMetrics().widthPixels;
+        int sh = getResources().getDisplayMetrics().heightPixels;
+        int wBucket = sw > 0 ? Math.round(20f * bounds.width() / sw) : 0;
+        int hBucket = sh > 0 ? Math.round(20f * bounds.height() / sh) : 0;
+        int lBucket = sw > 0 ? Math.round(10f * bounds.left / sw) : 0;
+        String viewId = "";
+        try {
+            String vid = node.getViewIdResourceName();
+            if (vid != null) viewId = vid;
+        } catch (Exception ignored) {
+        }
+        return "MEDIA\n" + label + "\n" + desc + "\n" + viewId
+                + "\n" + wBucket + "x" + hBucket + "L" + lBucket;
     }
 
     private int leftOf(BlockInfo info) {
@@ -1519,7 +2292,7 @@ public class SelectionReadService extends AccessibilityService {
      * 画面上の位置（右寄せバブル）で判定する。位置が取れない場合は
      * 除外しない（返信の読み漏らしを避けるため）。
      */
-    private boolean isOwnMessage(BlockInfo info, int screenWidth) {
+    private boolean isOwnMessage(BlockInfo info, int screenWidth, String kind) {
         String hint = info.hint.toLowerCase(Locale.ROOT);
         if (hint.contains("you sent") || hint.contains("your message")
                 || hint.contains("あなたが送信") || hint.contains("自分のメッセージ")) {
@@ -1528,12 +2301,12 @@ public class SelectionReadService extends AccessibilityService {
         if (screenWidth <= 0) return false;
         // テキストノード自体に加え、祖先（親バブル）の bounds も見る。
         // 全幅コンテナは L≈0・中心≈0.5 で条件を満たさないため誤判定しない。
-        if (matchesOwnBounds(info.bounds, screenWidth)) {
+        if (matchesOwnBounds(info.bounds, screenWidth, kind)) {
             info.ownBounds = info.bounds;
             return true;
         }
         for (Rect r : info.ancestorBounds) {
-            if (matchesOwnBounds(r, screenWidth)) {
+            if (matchesOwnBounds(r, screenWidth, kind)) {
                 info.ownBounds = r;
                 return true;
             }
@@ -1541,13 +2314,429 @@ public class SelectionReadService extends AccessibilityService {
         return false;
     }
 
-    private boolean matchesOwnBounds(Rect r, int screenWidth) {
+    private boolean matchesOwnBounds(Rect r, int screenWidth, String kind) {
         if (r == null || r.width() <= 0) return false;
         float left = (float) r.left / screenWidth;
         float right = (float) r.right / screenWidth;
         float center = (left + right) / 2f;
+        if (KIND_LINE.equals(kind)) {
+            // LINEの自分のバブルは右端≈0.97、左端は長さで0.2〜0.6。
+            // 相手のバブルは左端≈0.15・右端は最大でも0.85程度。
+            // 実機未確認のため診断のL/R/Cで調整できるよう記録する。
+            return left >= 0.18f && right >= 0.92f && center >= 0.58f;
+        }
         return left >= OWN_LEFT_MIN && right >= OWN_RIGHT_MIN
                 && center >= OWN_CENTER_MIN;
+    }
+
+    /** LINE用: 末尾の既読・時刻や日付区切りを取り除いて本文だけ残す。 */
+    private String cleanLineForReading(String block) {
+        String t = cleanForReading(block);
+        t = t.replaceAll("\\s*既読\\s*$", "");
+        t = t.replaceAll("\\s*(午前|午後)?\\s*[0-9]{1,2}:[0-9]{2}\\s*$", "");
+        t = t.replaceAll("\\s*既読\\s*$", "");
+        return t.trim();
+    }
+
+    /** LINEで画面に現れた本文を引用判定用に記録する（直近200件）。 */
+    private void recordLineText(String text, long now, int top) {
+        if (text == null || text.length() < 2) return;
+        LineTextSeen seen = recentLineTexts.remove(text);
+        if (seen == null) {
+            seen = new LineTextSeen();
+            seen.atMs = now;
+            seen.scanSeq = currentLineScanSeq;
+            seen.top = top;
+        } else {
+            // 初出時刻・スキャンは保持し、位置は最も上のものを残す。
+            // 並びは最新側へ移して、使われている文が残るようにする。
+            if (top < seen.top) seen.top = top;
+        }
+        recentLineTexts.put(text, seen);
+        while (recentLineTexts.size() > 200) {
+            Iterator<String> it = recentLineTexts.keySet().iterator();
+            it.next();
+            it.remove();
+        }
+    }
+
+    private static String headOf(String s, int n) {
+        if (s == null) return "";
+        String flat = s.replaceAll("\\s+", " ").trim();
+        return flat.substring(0, Math.min(n, flat.length()));
+    }
+
+    private void setQuoteDiag(String quote, String body, String reason) {
+        lastQuoteDiag = "(" + reason + " 引用「" + headOf(quote, 20)
+                + "」本文「" + headOf(body, 20) + "」)";
+    }
+
+    /** block の idx 以降と q の共通接頭辞長。 */
+    private static int commonPrefixLen(String block, int idx, String q) {
+        int max = Math.min(block.length() - idx, q.length());
+        int i = 0;
+        while (i < max && block.charAt(idx + i) == q.charAt(i)) i++;
+        return i;
+    }
+
+    /**
+     * block の idx 以降が q の前方にどれだけ近似一致するか、block側の
+     * 消費文字数を返す。一致率8割以上で8字以上一致した最長を採用。
+     * 空白と…は読み飛ばす（引用プレビューの短縮・改行差対策）。
+     */
+    private static int fuzzyPrefixLen(String block, int idx, String q) {
+        int i = idx;
+        int j = 0;
+        int matches = 0;
+        int best = 0;
+        while (i < block.length() && j < q.length()) {
+            char bc = block.charAt(i);
+            char qc = q.charAt(j);
+            if (bc == qc) {
+                matches++;
+                i++;
+                j++;
+            } else if (bc == ' ' || bc == '…') {
+                i++;
+                continue;
+            } else if (qc == ' ' || qc == '…') {
+                j++;
+                continue;
+            } else {
+                i++;
+                j++;
+            }
+            if (j >= 8 && matches * 5 >= j * 4) {
+                // q の大半を消費したか、引用の切れ目らしい位置なら候補
+                if (j >= q.length() * 7 / 10
+                        || i >= block.length()
+                        || block.charAt(i) == '…'
+                        || block.charAt(i) == ' ') {
+                    best = i - idx;
+                }
+            }
+        }
+        return best;
+    }
+
+    /** 既出として引用判定に使ってよい記録か（自分自身の誤認防止）。 */
+    private boolean lineTextEligible(LineTextSeen seen, BlockInfo info) {
+        if (seen.scanSeq < currentLineScanSeq) return true;
+        // 同一スキャンでも、対象ブロックより上にある元メッセージは
+        // 既出として使ってよい。
+        return info.bounds != null && seen.top < info.bounds.top - 4;
+    }
+
+    /**
+     * LINEリプライの引用部分を除いた本文を返す。引用だけのブロック
+     * （元メッセージのプレビュー単体）は null。
+     * v0.6.3 の「既出文の完全一致包含」だけでは、短縮表示（末尾…）・
+     * 送信者名付き結合・短い元メッセージの全文引用で剥がれなかった。
+     * ここでは構造判定（markLineQuoteStructure）の結果を最優先し、
+     * 次に既出文との前方一致・近似一致で剥がす。引用プレビュー単体は
+     * 既出でなくても引用らしい特徴（構造・viewId・短縮＋返信ヒント・
+     * 自ノードの返信説明文＋小さい表示）があれば除外に倒す。
+     */
+    private String stripLineQuote(String block, BlockInfo info, long now) {
+        lastQuoteDiag = "";
+        if (info.quotePreview) {
+            setQuoteDiag(block, "", "構造判定");
+            return null;
+        }
+        if (info.quoteStrippedFrom != null) {
+            setQuoteDiag(info.quoteStrippedFrom, block, "構造判定");
+            return block;
+        }
+        // 結合ブロック（送信者名＋引用＋返信本文）から引用を剥がす。
+        // 最も長く剥がせる候補を選ぶ。
+        String bestRest = null;
+        String bestQuote = null;
+        int bestEnd = -1;
+        for (Map.Entry<String, LineTextSeen> e : recentLineTexts.entrySet()) {
+            String q = e.getKey();
+            if (q.length() < 4 || q.equals(block)) continue;
+            if (!lineTextEligible(e.getValue(), info)) continue;
+            if (q.length() < 6 && !info.quoteHint && !info.quoteViewId) {
+                continue; // 短い既出文（送信者名等）だけの剥がしはしない
+            }
+            int maxIdx = Math.min(40, block.length() - 2);
+            for (int idx = 0; idx <= maxIdx; idx++) {
+                int end = -1;
+                int common = commonPrefixLen(block, idx, q);
+                if (common == q.length()) {
+                    end = idx + common; // 完全一致
+                } else if (common >= 6
+                        && (idx + common >= block.length()
+                                || block.charAt(idx + common) == '…'
+                                || common >= 12)) {
+                    end = idx + common; // 短縮表示された引用の前方一致
+                } else {
+                    int fuzzy = fuzzyPrefixLen(block, idx, q);
+                    if (fuzzy >= 8) end = idx + fuzzy; // 近似一致
+                }
+                if (end <= 0 || end >= block.length()) continue;
+                String rest = block.substring(end)
+                        .replaceAll("^[\\s:：・…]+", "").trim();
+                if (rest.length() < 1 || lineUiReason(rest) != null) continue;
+                boolean hasLetter = false;
+                for (int i = 0; i < rest.length(); i++) {
+                    if (Character.isLetterOrDigit(rest.charAt(i))) {
+                        hasLetter = true;
+                        break;
+                    }
+                }
+                if (!hasLetter) continue;
+                if (end > bestEnd) {
+                    bestEnd = end;
+                    bestRest = rest;
+                    bestQuote = block.substring(idx, end);
+                }
+                break; // この q では最も左の一致だけ見る
+            }
+        }
+        if (bestRest != null) {
+            setQuoteDiag(bestQuote, bestRest, "既出一致");
+            return bestRest;
+        }
+        // 引用プレビュー単体らしいか
+        boolean truncated = block.endsWith("…") || block.endsWith("...");
+        String core = truncated
+                ? block.replaceAll("(…|\\.\\.\\.)$", "").trim() : block;
+        if (info.ownQuoteViewId) {
+            setQuoteDiag(block, "", "viewId");
+            return null;
+        }
+        if (truncated && (info.quoteHint || info.ownQuoteHint)) {
+            setQuoteDiag(block, "", "短縮+返信ヒント");
+            return null;
+        }
+        if (info.ownQuoteHint && info.bounds != null) {
+            int sw = getResources().getDisplayMetrics().widthPixels;
+            int sh = getResources().getDisplayMetrics().heightPixels;
+            if (sh > 0 && sw > 0
+                    && info.bounds.height() <= sh * 0.045f
+                    && info.bounds.width() <= sw * 0.80f) {
+                setQuoteDiag(block, "", "返信説明文+小表示");
+                return null;
+            }
+        }
+        if (core.length() >= 4 && (truncated || info.quoteHint
+                || info.ownQuoteHint)) {
+            for (Map.Entry<String, LineTextSeen> e
+                    : recentLineTexts.entrySet()) {
+                String q = e.getKey();
+                if (!lineTextEligible(e.getValue(), info)) continue;
+                // 全文引用（q と同長）も含める。v0.6.3 は q が core より
+                // 長い場合だけだったため、短い元メッセージが漏れた。
+                boolean known = q.equals(core) || q.contains(core)
+                        || commonPrefixLen(core, 0, q)
+                                >= Math.min(core.length(), q.length()) * 4 / 5
+                                && commonPrefixLen(core, 0, q) >= 6
+                        || fuzzyPrefixLen(core, 0, q) >= 8;
+                if (known) {
+                    setQuoteDiag(block, "", "既出一致");
+                    return null;
+                }
+            }
+        }
+        return block;
+    }
+
+    private static final class QuotePair {
+        BlockInfo upper;
+        BlockInfo lower;
+        Rect ancestor;
+    }
+
+    /**
+     * 包含除去前の生ブロックから、リプライバブルの構造（同一バブル内に
+     * 上下に積まれた引用プレビュー＋返信本文）を特定する。
+     * - 上ブロックに quotePreview を立て、単体では読まない。
+     * - 結合ブロック（引用＋本文を含む親）は本文だけに書き換える。
+     * 通常バブルはテキストが1つだけなので、バブル幅の共通祖先内に
+     * 縦積みテキストが2つあること自体が強い手がかりになる。送信者名＋
+     * 本文の組でも上（名前）が除外されるだけで本文は読める。
+     */
+    private void markLineQuoteStructure(
+            LinkedHashMap<String, BlockInfo> blocks) {
+        int sw = getResources().getDisplayMetrics().widthPixels;
+        int sh = getResources().getDisplayMetrics().heightPixels;
+        if (sw <= 0 || sh <= 0) return;
+        List<BlockInfo> cands = new ArrayList<>();
+        for (BlockInfo b : blocks.values()) {
+            if (b.mediaLabel != null || b.bounds == null) continue;
+            String clean = cleanLineForReading(b.text);
+            if (clean.length() >= 2 && lineUiReason(clean) == null) {
+                cands.add(b);
+            }
+        }
+        // 子ブロックを複数含む結合ブロックを先に印付けする
+        for (BlockInfo b : cands) {
+            int contained = 0;
+            for (BlockInfo c : cands) {
+                if (c != b && b.text.length() > c.text.length() + 2
+                        && b.text.contains(c.text)) {
+                    contained++;
+                }
+            }
+            if (contained >= 2) b.combinedParent = true;
+        }
+        List<QuotePair> pairs = new ArrayList<>();
+        for (BlockInfo upper : cands) {
+            if (upper.combinedParent) continue;
+            for (BlockInfo lower : cands) {
+                if (lower == upper || lower.combinedParent) continue;
+                Rect ub = upper.bounds;
+                Rect lb = lower.bounds;
+                int gap = lb.top - ub.bottom;
+                if (gap < -sh * 0.01f || gap > sh * 0.05f) continue;
+                int overlap = Math.min(ub.right, lb.right)
+                        - Math.max(ub.left, lb.left);
+                // 自分のリプライは本文が右寄せで重なりが小さいことが
+                // あるため、返信ヒントがある場合は緩める。
+                float overlapMin = (upper.quoteHint || upper.quoteViewId
+                        || upper.ownQuoteHint) ? 0.25f : 0.5f;
+                if (overlap < Math.min(ub.width(), lb.width())
+                        * overlapMin) {
+                    continue;
+                }
+                // URL本文＋リンクプレビューの組を引用と誤認しない
+                if (upper.text.contains("http")
+                        || lower.text.contains("http")) continue;
+                Rect ancestor = null;
+                for (Rect r : upper.ancestorBounds) {
+                    if (r.width() > sw * 0.92f || r.left < sw * 0.03f) {
+                        continue;
+                    }
+                    if (r.top > ub.top + sh * 0.01f
+                            || r.bottom < lb.bottom - sh * 0.01f
+                            || r.left > Math.min(ub.left, lb.left) + sw * 0.02f
+                            || r.right < Math.max(ub.right, lb.right)
+                                    - sw * 0.02f) {
+                        continue;
+                    }
+                    if (ub.top - r.top > sh * 0.04f
+                            || r.bottom - lb.bottom > sh * 0.04f) {
+                        continue; // バブルに対して上下の余白が大きすぎる
+                    }
+                    boolean shared = false;
+                    for (Rect r2 : lower.ancestorBounds) {
+                        if (r.equals(r2)) {
+                            shared = true;
+                            break;
+                        }
+                    }
+                    if (shared) {
+                        ancestor = r;
+                        break;
+                    }
+                }
+                if (ancestor == null) continue;
+                boolean strong = upper.quoteHint || lower.quoteHint
+                        || upper.quoteViewId || lower.quoteViewId
+                        || upper.ownQuoteHint;
+                int features = 0;
+                if (ub.left >= lb.left + sw * 0.008f) features++; // 字下げ
+                if (ub.height() <= lb.height() * 0.92f) features++; // 小さい字
+                if (ub.width() <= lb.width() * 0.98f) features++;
+                if (upper.text.endsWith("…")
+                        || upper.text.endsWith("...")) features++;
+                String upperClean = cleanLineForReading(upper.text);
+                for (String q : recentLineTexts.keySet()) {
+                    if (q.equals(upperClean) || q.contains(upperClean)
+                            || commonPrefixLen(upperClean, 0, q) >= 8) {
+                        features++; // 既出の文
+                        break;
+                    }
+                }
+                if (!strong && features < 2) continue;
+                QuotePair pair = new QuotePair();
+                pair.upper = upper;
+                pair.lower = lower;
+                pair.ancestor = ancestor;
+                pairs.add(pair);
+            }
+        }
+        // 下の本文を先に確定する（名前＋引用＋本文の三段でも本文が残る）
+        pairs.sort(Comparator.comparingInt(
+                (QuotePair p) -> p.lower.bounds.top).reversed());
+        for (QuotePair pair : pairs) {
+            pair.upper.quotePreview = true;
+            if (!pair.lower.quotePreview
+                    && pair.lower.quoteStrippedFrom == null) {
+                pair.lower.quoteStrippedFrom = pair.upper.text;
+            }
+            // 同じバブル内で本文より上にあるものは全て引用側
+            for (BlockInfo c : cands) {
+                if (c == pair.lower || c.combinedParent
+                        || c.bounds == null) continue;
+                if (c.bounds.bottom <= pair.lower.bounds.top + sh * 0.01f
+                        && c.bounds.top >= pair.ancestor.top - sh * 0.01f
+                        && c.bounds.left >= pair.ancestor.left - sw * 0.02f
+                        && c.bounds.right <= pair.ancestor.right
+                                + sw * 0.02f) {
+                    c.quotePreview = true;
+                }
+            }
+            // 結合ブロックは返信本文だけに書き換える
+            for (BlockInfo b : blocks.values()) {
+                if (b.combinedParent
+                        && b.text.contains(pair.upper.text)
+                        && b.text.contains(pair.lower.text)) {
+                    b.text = pair.lower.text;
+                    b.bounds = pair.lower.bounds;
+                    b.quoteStrippedFrom = pair.upper.text;
+                }
+            }
+        }
+    }
+
+    /** LINEのUI文言らしいブロックなら除外理由を返す。 */
+    private String lineUiReason(String block) {
+        String t = block.trim();
+        if (t.isEmpty()) return "空";
+        // 既読・時刻・日付区切り
+        if (t.matches("既読(\\s*[0-9]+)?")) return "LINE既読表示";
+        if (t.matches("(午前|午後)?\\s*[0-9]{1,2}:[0-9]{2}")) return "LINE時刻";
+        if (t.matches("[0-9]{4}年[0-9]{1,2}月[0-9]{1,2}日(\\s*[(（][月火水木金土日][)）])?")
+                || t.matches("[0-9]{1,2}月[0-9]{1,2}日(\\s*[(（][月火水木金土日][)）])?")
+                || t.equals("今日") || t.equals("昨日")) return "LINE日付区切り";
+        // スタンプ・絵文字・記号のみ（文字・数字を含まない）
+        boolean hasLetterOrDigit = false;
+        for (int i = 0; i < t.length(); i++) {
+            if (Character.isLetterOrDigit(t.charAt(i))) {
+                hasLetterOrDigit = true;
+                break;
+            }
+        }
+        if (!hasLetterOrDigit) return "LINEスタンプ/絵文字のみ";
+        // 入力欄・タブ・カード等の定型文言（ブロック全体が一致/短文）
+        // 送信者アイコン等の説明文（「プロフィール」と読み上げる誤検出対策）
+        if (t.matches("プロフィール(画像|写真)?")
+                || t.matches(".{1,20}のプロフィール(画像|写真)?")
+                || t.equals("アイコン") || t.equals("プロフィールアイコン")) {
+            return "LINEプロフィール説明文";
+        }
+        String[] labels = {
+                "メッセージを入力", "メッセージ", "スタンプ", "絵文字",
+                "写真・動画", "アルバム", "ノート", "通話", "ビデオ通話",
+                "音声通話", "グループ通話", "メンバー", "招待", "検索",
+                "ホーム", "トーク", "ニュース", "ウォレット", "VOOM",
+                "未読メッセージ", "ここから未読メッセージ",
+                "通話が終了しました", "不在着信", "着信がありました"};
+        for (String label : labels) {
+            if (t.equals(label)) return "LINEカード/タブ文言";
+        }
+        if (t.length() <= 40 && !t.contains("。")
+                && (t.contains("通話が終了") || t.contains("不在着信")
+                        || t.contains("アルバムに写真を追加")
+                        || t.contains("ノートを作成")
+                        || t.contains("が参加しました")
+                        || t.contains("が退出しました")
+                        || t.contains("招待しました"))) {
+            return "LINEカード文言";
+        }
+        return null;
     }
 
     /**
@@ -1589,7 +2778,8 @@ public class SelectionReadService extends AccessibilityService {
     /** 安定確認待ち候補の成長形（接頭辞関係）か。新着の続きは過去ログにしない。 */
     private boolean hasPendingPrefix(String block) {
         for (PendingBlock pb : pendingBlocks.values()) {
-            if (block.startsWith(pb.text) || pb.text.startsWith(block)) return true;
+            if (!pb.media
+                    && (block.startsWith(pb.text) || pb.text.startsWith(block))) return true;
         }
         return false;
     }
@@ -1627,15 +2817,29 @@ public class SelectionReadService extends AccessibilityService {
     /** 親子で重複するブロック（短い方が長い方に含まれる）を落とす。 */
     private List<BlockInfo> dropContained(LinkedHashMap<String, BlockInfo> blocks) {
         List<BlockInfo> sorted = new ArrayList<>(blocks.values());
-        sorted.sort(Comparator.comparingInt((BlockInfo b) -> b.text.length()).reversed());
+        sorted.sort(Comparator.comparingInt((BlockInfo b) -> b.text.length()).reversed()
+                .thenComparing(Comparator.comparingLong(
+                        (BlockInfo b) -> b.bounds != null
+                                ? (long) b.bounds.width() * b.bounds.height() : 0L)
+                        .reversed()));
         List<BlockInfo> kept = new ArrayList<>();
         for (BlockInfo block : sorted) {
             boolean contained = false;
             for (BlockInfo k : kept) {
-                if (k.text.contains(block.text)) {
+                boolean kMedia = k.mediaLabel != null;
+                boolean bMedia = block.mediaLabel != null;
+                if (kMedia && bMedia) {
+                    // 親コンテナと子ImageView等、同じメディアの二重検出は
+                    // 重なりが大きい方だけ残す（大きい方を優先）。
+                    if (mediaOverlap(k.bounds, block.bounds)) {
+                        contained = true;
+                        break;
+                    }
+                } else if (!kMedia && !bMedia && k.text.contains(block.text)) {
                     contained = true;
                     break;
                 }
+                // メディアのラベル（「画像」等）と通常文は包含判定しない
             }
             if (!contained) kept.add(block);
         }
@@ -1649,14 +2853,27 @@ public class SelectionReadService extends AccessibilityService {
         return kept;
     }
 
+    /** 2つのメディアboundsが同じものとみなせるほど重なっているか。 */
+    private boolean mediaOverlap(Rect a, Rect b) {
+        if (a == null || b == null) return false;
+        Rect inter = new Rect();
+        if (!inter.setIntersect(a, b)) return false;
+        long interArea = (long) inter.width() * inter.height();
+        long minArea = Math.min((long) a.width() * a.height(),
+                (long) b.width() * b.height());
+        return minArea > 0 && interArea * 2 >= minArea;
+    }
+
     /** 時刻・記号・数字だけの短文らしいものを除くための最低限の判定。 */
-    private boolean hasEnoughLetters(String text) {
+    private boolean hasEnoughLetters(String text, int minChars) {
         int letters = 0;
         for (int i = 0; i < text.length(); i++) {
             char c = text.charAt(i);
             if (Character.isLetter(c)) letters++;
         }
-        return letters >= 10;
+        // LINE等の短文対象では文字1つ以上あれば候補にする
+        // （時刻・既読・スタンプ等は除外ルールで先に落とす）。
+        return letters >= (minChars < AUTO_MIN_CHARS ? 1 : 10);
     }
 
     private String hashOf(String text) {
@@ -1688,6 +2905,9 @@ public class SelectionReadService extends AccessibilityService {
         List<CharSequence> texts = event.getText();
         int from = event.getFromIndex();
         int to = event.getToIndex();
+        // 選択範囲が空（文字入力中のカーソル移動等）ならここで終了し、
+        // 画面全体のツリー探索をしない。
+        if (from >= 0 && to == from) return null;
         if (texts != null && !texts.isEmpty() && from >= 0 && to > from) {
             for (CharSequence cs : texts) {
                 if (cs != null && cs.length() >= to) {
@@ -1697,6 +2917,15 @@ public class SelectionReadService extends AccessibilityService {
         }
         // 2) イベント発生元ノード
         AccessibilityNodeInfo source = event.getSource();
+        if (source != null) {
+            int selStart = source.getTextSelectionStart();
+            int selEnd = source.getTextSelectionEnd();
+            if (selStart >= 0 && selEnd == selStart) {
+                // 発生元でも選択範囲が空ならツリー探索へ進まない
+                source.recycle();
+                return null;
+            }
+        }
         String fromSource = selectedTextOf(source);
         if (source != null) source.recycle();
         if (fromSource != null) return fromSource;

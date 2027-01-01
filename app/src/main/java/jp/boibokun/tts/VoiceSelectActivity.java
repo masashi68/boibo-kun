@@ -38,6 +38,8 @@ public class VoiceSelectActivity extends Activity {
     private TextPlayer previewPlayer;
     private volatile int previewingStyleId = -1;
     private volatile int previewGeneration = 0;
+    /** 画面が前面にあるか。ダウンロード完了後の自動試聴は前面のときだけ行う。 */
+    private volatile boolean foreground = false;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -104,13 +106,21 @@ public class VoiceSelectActivity extends Activity {
     }
 
     @Override
+    protected void onResume() {
+        super.onResume();
+        foreground = true;
+    }
+
+    @Override
     protected void onPause() {
+        foreground = false;
         super.onPause();
         stopPreview();
     }
 
     @Override
     protected void onDestroy() {
+        foreground = false;
         stopPreview();
         if (previewPlayer != null) {
             previewPlayer.shutdown();
@@ -211,6 +221,9 @@ public class VoiceSelectActivity extends Activity {
     }
 
     private void startPreview(VoiceCatalog.Entry entry) {
+        // 画面を離れている・破棄済みのときは鳴らさない
+        // （ダウンロード完了後の自動試聴が裏で鳴るのを防ぐ）
+        if (!foreground || isFinishing() || isDestroyed()) return;
         stopPreview();
         int generation = ++previewGeneration;
         previewingStyleId = entry.styleId;
@@ -218,18 +231,20 @@ public class VoiceSelectActivity extends Activity {
                 + "（速度 " + VoicePrefs.speedPercent(this) + "%）");
         refreshVoiceList();
         if (previewPlayer == null) {
-            previewPlayer = new TextPlayer(this, error -> runOnUiThread(() -> {
-                if (generation != previewGeneration) return;
-                previewingStyleId = -1;
-                if (error != null) {
-                    status.setText("状態: 試聴失敗 " + error);
-                } else {
-                    updateStatusSelected();
-                }
-                refreshVoiceList();
-            }));
+            // 既定リスナーは使わない。再生ごとに下のリスナーを渡し、
+            // その再生の世代を捕捉させる（初回世代のまま張り付くのを防ぐ）
+            previewPlayer = new TextPlayer(this, error -> { });
         }
-        previewPlayer.start(PREVIEW_TEXT, entry);
+        previewPlayer.start(PREVIEW_TEXT, entry, error -> runOnUiThread(() -> {
+            if (generation != previewGeneration) return;
+            previewingStyleId = -1;
+            if (error != null) {
+                status.setText("状態: 試聴失敗 " + error);
+            } else {
+                updateStatusSelected();
+            }
+            refreshVoiceList();
+        }));
     }
 
     private void stopPreview() {
@@ -314,7 +329,13 @@ public class VoiceSelectActivity extends Activity {
                     if (selectAfter) {
                         selectVoice(entry);
                     } else if (previewAfter) {
-                        startPreview(entry);
+                        if (foreground && !isFinishing() && !isDestroyed()) {
+                            startPreview(entry);
+                        } else {
+                            // 画面を離れている間に完了した場合は鳴らさない
+                            status.setText("状態: ダウンロード完了 "
+                                    + entry.character + " " + entry.styleName);
+                        }
                     }
                 });
             } catch (Exception ex) {

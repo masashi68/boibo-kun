@@ -2,8 +2,12 @@ package jp.boibokun.tts;
 
 import android.content.Context;
 import android.media.AudioAttributes;
+import android.media.AudioFocusRequest;
 import android.media.AudioFormat;
+import android.media.AudioManager;
 import android.media.AudioTrack;
+import android.os.Handler;
+import android.os.Looper;
 import android.util.Log;
 
 import java.util.List;
@@ -17,10 +21,23 @@ import java.util.concurrent.Future;
  * ReadTextActivity（PROCESS_TEXT/共有）とユーザー補助サービス
  * （常駐選択読み上げ・Muse自動読み上げ）の両方から使う。
  * TTSエンジン経由の再生はここを通らず、呼び出し側の速度指定が優先される。
+ *
+ * 再生ごとに Session（停止フラグ・AudioTrack・音声フォーカス・リスナー）を
+ * 分ける。再生中に次の start が来たら旧セッションを止めて置き換え、
+ * 旧スレッドの後始末は自分のセッション分だけを行い、新しい再生の
+ * track や再生中状態には触らない。置き換えられた旧セッションの
+ * onDone は呼ばない（新しい再生の onDone が代わりに届く）。
+ *
+ * 再生前に音声フォーカス（GAIN_TRANSIENT_MAY_DUCK）を取得し、終了時に
+ * 解放する。音楽はダッキングされ、通話中など取得できない場合は
+ * 重ねて鳴らさず失敗として onDone する。再生中にフォーカスを失ったら
+ * （通話着信など）その再生を止め、ダッキング要求なら音量を下げる。
  */
 class TextPlayer {
     private static final String TAG = "BoiboKun";
     static final int PITCH = 100;
+    private static final float DUCK_VOLUME = 0.2f;
+    private static final Handler MAIN_HANDLER = new Handler(Looper.getMainLooper());
 
     interface Listener {
         /** 再生進捗（任意スレッドから呼ばれる）。 */
@@ -29,11 +46,30 @@ class TextPlayer {
         void onDone(Exception error);
     }
 
+    /** 1回の再生分の状態。再生スレッドと停止要求側で共有する。 */
+    private static final class Session {
+        final long id;
+        final Listener listener;
+        volatile boolean stopRequested = false;
+        volatile AudioTrack track;
+        volatile boolean ducked = false;
+        // focusRequest / focusAbandoned は this で同期して読み書きする
+        AudioFocusRequest focusRequest;
+        boolean focusAbandoned = false;
+
+        Session(long id, Listener listener) {
+            this.id = id;
+            this.listener = listener;
+        }
+    }
+
     private final Context context;
     private final Listener listener;
-    private volatile boolean stopRequested = false;
-    private volatile boolean playing = false;
-    private AudioTrack track;
+    private final Object lock = new Object();
+    /** 現在の再生セッション（lock で保護）。null なら再生していない。 */
+    private Session current;
+    /** 最後に開始したセッションの id（lock で保護）。旧 onDone の抑制判定用。 */
+    private long latestSessionId = 0;
     private final ExecutorService synthExecutor = Executors.newSingleThreadExecutor(r -> {
         Thread t = new Thread(r, "boibokun-player-synth");
         t.setDaemon(true);
@@ -46,12 +82,14 @@ class TextPlayer {
     }
 
     boolean isPlaying() {
-        return playing;
+        synchronized (lock) {
+            return current != null;
+        }
     }
 
     /** 別スレッドで再生を開始する。文が空なら即 onDone。 */
     void start(String text) {
-        start(text, null);
+        start(text, null, null);
     }
 
     /**
@@ -59,31 +97,64 @@ class TextPlayer {
      * entry が null なら選択中の声。速度は設定値（VoicePrefs）を適用する。
      */
     void start(String text, VoiceCatalog.Entry entry) {
+        start(text, entry, null);
+    }
+
+    /**
+     * リスナーを指定して再生を開始する。sessionListener が null なら
+     * コンストラクタのリスナーを使う。再生ごとにリスナーを渡せば、
+     * コールバックがその再生の世代・対象を捕捉できる。
+     * 再生中に呼ばれたら旧再生を止めて置き換える。
+     */
+    void start(String text, VoiceCatalog.Entry entry, Listener sessionListener) {
+        Listener effective = sessionListener != null ? sessionListener : listener;
         List<String> sentences = BoiboTtsService.splitSentences(text);
         if (sentences.isEmpty()) {
-            listener.onDone(null);
+            effective.onDone(null);
             return;
         }
-        stopRequested = false;
-        playing = true;
         // 再生開始時点の設定速度を固定する（再生中の変更は次回から）
         int speechRate = VoicePrefs.speedPercent(context);
-        new Thread(() -> playAll(sentences, speechRate, entry), "boibokun-player").start();
+        Session session;
+        synchronized (lock) {
+            session = new Session(++latestSessionId, effective);
+            Session old = current;
+            current = session;
+            if (old != null) {
+                // 旧再生を止める。旧スレッドの後始末は旧セッション分だけに
+                // 閉じているので、新しい再生には影響しない。
+                // フォーカス取得中の旧スレッドと直列化するため lock 内で行う
+                stopSession(old);
+            }
+        }
+        new Thread(() -> playAll(session, sentences, speechRate, entry),
+                "boibokun-player").start();
     }
 
     void stop() {
-        stopRequested = true;
-        releaseTrack();
+        Session session;
+        synchronized (lock) {
+            session = current;
+        }
+        if (session != null) {
+            stopSession(session);
+        }
     }
 
     /**
      * 再生中フラグが張り付いたときの強制解除（ウォッチドッグ用）。
      * 合成待ち等で playAll が戻らなくても、次の再生を開始できるようにする。
+     * 旧スレッドが後から戻っても、新しい再生の状態には触らない。
      */
     void forceReset() {
-        stopRequested = true;
-        playing = false;
-        releaseTrack();
+        Session session;
+        synchronized (lock) {
+            session = current;
+            current = null;
+        }
+        if (session != null) {
+            stopSession(session);
+        }
     }
 
     void shutdown() {
@@ -91,7 +162,15 @@ class TextPlayer {
         synthExecutor.shutdownNow();
     }
 
-    private void playAll(List<String> sentences, int speechRate, VoiceCatalog.Entry entry) {
+    /** セッションに停止を要求し、その track と音声フォーカスを解放する。 */
+    private void stopSession(Session session) {
+        session.stopRequested = true;
+        releaseTrack(session);
+        abandonFocus(session);
+    }
+
+    private void playAll(Session session, List<String> sentences, int speechRate,
+                         VoiceCatalog.Entry entry) {
         Exception error = null;
         try {
             VoicevoxEngine engine = VoicevoxEngine.get(context);
@@ -101,7 +180,7 @@ class TextPlayer {
                     VoicevoxEngine.SAMPLE_RATE,
                     AudioFormat.CHANNEL_OUT_MONO,
                     AudioFormat.ENCODING_PCM_16BIT);
-            track = new AudioTrack.Builder()
+            AudioTrack track = new AudioTrack.Builder()
                     .setAudioAttributes(new AudioAttributes.Builder()
                             .setUsage(AudioAttributes.USAGE_MEDIA)
                             .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
@@ -114,48 +193,166 @@ class TextPlayer {
                     .setBufferSizeInBytes(Math.max(minBuf, VoicevoxEngine.SAMPLE_RATE * 2))
                     .setTransferMode(AudioTrack.MODE_STREAM)
                     .build();
-            track.play();
+            session.track = track;
+            if (session.stopRequested) {
+                // track 生成前に停止要求が来ていた（stop 側は track を
+                // 見られていない）ので、自分で片付けて終わる
+                releaseTrack(session);
+                return;
+            }
 
             long writtenFrames = 0;
+            boolean started = false;
             // 先読み: 次文の合成を別スレッドで進めながら現在文を再生する
-            for (int i = 0; i < sentences.size() && !stopRequested; i++) {
-                listener.onProgress(i, sentences.size());
+            for (int i = 0; i < sentences.size() && !session.stopRequested; i++) {
+                session.listener.onProgress(i, sentences.size());
                 // 合成が固まっても再生スレッドごと張り付かないよう上限を付ける
                 byte[] pcm = next.get(30, java.util.concurrent.TimeUnit.SECONDS);
-                if (i + 1 < sentences.size() && !stopRequested) {
+                if (i + 1 < sentences.size() && !session.stopRequested) {
                     next = submitSynth(engine, sentences.get(i + 1), speechRate, entry);
                 }
+                if (!started) {
+                    if (session.stopRequested) break;
+                    // 最初の音声が用意できてからフォーカスを取り、鳴らし始める
+                    // （合成待ちの間、音楽をダッキングし続けないため）
+                    requestFocus(session);
+                    if (session.stopRequested) break;
+                    track.play();
+                    if (session.ducked) track.setVolume(DUCK_VOLUME);
+                    started = true;
+                }
                 int offset = 0;
-                while (offset < pcm.length && !stopRequested && track != null) {
+                while (offset < pcm.length && !session.stopRequested) {
                     int written = track.write(pcm, offset, pcm.length - offset);
                     if (written < 0) {
-                        stopRequested = true;
+                        session.stopRequested = true;
                         break;
                     }
                     offset += written;
                     writtenFrames += written / 2;
                 }
             }
-            if (!stopRequested && track != null) {
+            if (started && !session.stopRequested) {
                 // 書き込んだ音声が鳴り終わるまで待つ（想定時間+10秒で打ち切り、
                 // 再生ヘッドが進まない異常でも張り付かない）
                 long waitDeadline = System.currentTimeMillis()
                         + writtenFrames * 1000L / VoicevoxEngine.SAMPLE_RATE + 10000;
-                while (!stopRequested && track != null
+                while (!session.stopRequested
                         && track.getPlaybackHeadPosition() < writtenFrames
                         && System.currentTimeMillis() < waitDeadline) {
                     Thread.sleep(50);
                 }
             }
         } catch (Exception e) {
-            if (!stopRequested) {
+            if (!session.stopRequested) {
                 Log.e(TAG, "text player failed", e);
                 error = e;
             }
         } finally {
-            playing = false;
-            releaseTrack();
-            listener.onDone(error);
+            releaseTrack(session);
+            abandonFocus(session);
+            boolean notify;
+            synchronized (lock) {
+                if (current == session) {
+                    current = null;
+                }
+                // 新しい再生に置き換えられていたら onDone は呼ばない
+                // （呼び出し側のUIを旧再生の終了で消さないため）
+                notify = session.id == latestSessionId;
+            }
+            if (notify) {
+                session.listener.onDone(error);
+            }
+        }
+    }
+
+    /**
+     * 音声フォーカスを取得する。取得できない場合（通話中など）は
+     * 例外を投げ、重ねて鳴らさない。
+     */
+    private void requestFocus(Session session) {
+        AudioManager audioManager =
+                (AudioManager) context.getSystemService(Context.AUDIO_SERVICE);
+        if (audioManager == null) return;
+        AudioFocusRequest request = new AudioFocusRequest.Builder(
+                AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
+                .setAudioAttributes(new AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                        .build())
+                .setWillPauseWhenDucked(false)
+                .setOnAudioFocusChangeListener(change -> onFocusChange(session, change),
+                        MAIN_HANDLER)
+                .build();
+        // 置き換え（start 内の旧セッション停止）と直列化する。旧セッションが
+        // 新しい再生の後からフォーカスを取り直して、新しい再生へ
+        // フォーカスロスを飛ばす競合を防ぐ
+        synchronized (lock) {
+            if (session.stopRequested) return;
+            synchronized (session) {
+                session.focusRequest = request;
+                session.focusAbandoned = false;
+            }
+            int result = audioManager.requestAudioFocus(request);
+            if (result != AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
+                abandonFocus(session);
+                throw new IllegalStateException(
+                        "音声フォーカスを取得できませんでした（通話中など）");
+            }
+            if (session.stopRequested) {
+                // 取得中に停止要求が来ていたら、取った分をすぐ返す
+                abandonFocus(session);
+            }
+        }
+    }
+
+    private void onFocusChange(Session session, int change) {
+        switch (change) {
+            case AudioManager.AUDIOFOCUS_LOSS:
+            case AudioManager.AUDIOFOCUS_LOSS_TRANSIENT:
+                // 通話着信など。重ねて鳴らさず、この再生を止める
+                stopSession(session);
+                break;
+            case AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK:
+                session.ducked = true;
+                AudioTrack duckTrack = session.track;
+                if (duckTrack != null) {
+                    try {
+                        duckTrack.setVolume(DUCK_VOLUME);
+                    } catch (Exception ignored) {
+                    }
+                }
+                break;
+            case AudioManager.AUDIOFOCUS_GAIN:
+                session.ducked = false;
+                AudioTrack gainTrack = session.track;
+                if (gainTrack != null && !session.stopRequested) {
+                    try {
+                        gainTrack.setVolume(1.0f);
+                    } catch (Exception ignored) {
+                    }
+                }
+                break;
+            default:
+                break;
+        }
+    }
+
+    /** セッションの音声フォーカスを一度だけ解放する。 */
+    private void abandonFocus(Session session) {
+        AudioFocusRequest request;
+        synchronized (session) {
+            if (session.focusRequest == null || session.focusAbandoned) return;
+            session.focusAbandoned = true;
+            request = session.focusRequest;
+        }
+        AudioManager audioManager =
+                (AudioManager) context.getSystemService(Context.AUDIO_SERVICE);
+        if (audioManager != null) {
+            try {
+                audioManager.abandonAudioFocusRequest(request);
+            } catch (Exception ignored) {
+            }
         }
     }
 
@@ -166,7 +363,13 @@ class TextPlayer {
                 : engine.synthesizePcmForEntry(sentence, speechRate, PITCH, entry));
     }
 
-    private synchronized void releaseTrack() {
+    /** セッション自分の track だけを解放する。 */
+    private void releaseTrack(Session session) {
+        AudioTrack track;
+        synchronized (session) {
+            track = session.track;
+            session.track = null;
+        }
         if (track != null) {
             try {
                 track.pause();
@@ -174,7 +377,6 @@ class TextPlayer {
                 track.release();
             } catch (Exception ignored) {
             }
-            track = null;
         }
     }
 }
