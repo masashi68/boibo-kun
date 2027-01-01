@@ -19,6 +19,10 @@ import java.util.List;
  * 通話15/40/120秒後のキュー保持、「了解です」2回目3通り、
  * 「届きましたか」→「届きました」、同じトーク復帰、8件同時新着、
  * トーク名先行表示、約8,800字返信の成長時の順番。
+ * さらに: 別アプリ20秒→同じトーク復帰で既読短文を読み直さない、
+ * 上スクロール20秒→下へ戻っても読み直さない、一覧→最初のトークで
+ * 過去分を読まない、再生終了通知前にスキャンが走っても待機返信が
+ * 消えない（currentAutoBlock ガード）。
  */
 public class ServiceTest {
     static final String LINE = "jp.naver.line.android";
@@ -29,6 +33,7 @@ public class ServiceTest {
         System.out.println((ok ? "PASS " : "FAIL ") + name);
         if (!ok) {
             System.out.println("  spoken=" + AudioTrack.SPOKEN);
+            System.out.println("  diag=\n" + SharedPreferences.get("auto_diag").getString("log", ""));
             System.exit(1);
         }
     }
@@ -111,6 +116,37 @@ public class ServiceTest {
         e.type = AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED;
         e.pkg = pkg;
         service.onAccessibilityEvent(e);
+    }
+
+
+    static void otherApp() {
+        AccessibilityNodeInfo other = node("com.example.other", "", 0, 0, 1080, 2400);
+        AccessibilityService.root = other;
+        AccessibilityEvent e = new AccessibilityEvent();
+        e.type = AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED;
+        e.pkg = "com.example.other";
+        service.onAccessibilityEvent(e);
+    }
+
+    static void scrollEvent(int scrollY) {
+        AccessibilityEvent e = new AccessibilityEvent();
+        e.type = AccessibilityEvent.TYPE_VIEW_SCROLLED;
+        e.pkg = LINE;
+        e.scrollY = scrollY;
+        e.maxScrollY = 2000;
+        service.onAccessibilityEvent(e);
+    }
+
+    /** LINEトーク一覧画面（見出し「トーク」＋プレビュー行）。 */
+    static void lineListScreen() {
+        AccessibilityNodeInfo root = node(LINE, "", 0, 0, 1080, 2400);
+        root.children.add(node(LINE, "トーク", 60, 70, 300, 150));
+        root.children.add(node(LINE, "山田さん", 200, 350, 600, 430));
+        root.children.add(node(LINE, "過去のプレビューです", 200, 440, 900, 520));
+        root.children.add(node(LINE, "ぼよーん", 200, 650, 600, 730));
+        root.children.add(node(LINE, "了解です", 200, 740, 900, 820));
+        AccessibilityService.root = root;
+        event(LINE);
     }
 
     static List<String> spoken() {
@@ -312,6 +348,154 @@ public class ServiceTest {
         check(ordered, "long growing reply in order");
     }
 
+
+    // 項目2: 別アプリに20秒いて同じトークへ戻っても既読短文を読み直さない
+    static void returnAfter20sNoNew() throws Exception {
+        freshService();
+        String[][] msgs = {
+                {"明日の集合は駅前でお願いします", "0"},
+                {"了解です", "0"},
+                {"15時でお願いします", "0"}};
+        lineScreen("ぼよーん", msgs);
+        settle(2000);
+        check(spoken().isEmpty(), "return20 baseline");
+        otherApp();
+        settle(20000);
+        lineScreen("ぼよーん", msgs);
+        settle(3000);
+        check(spoken().isEmpty(), "return20 no re-read of seen short texts");
+    }
+
+    // 項目2: 上へスクロールして20秒読み、下へ戻っても既読短文を読み直さない
+    static void scrollUpReturnNoReread() throws Exception {
+        freshService();
+        String[][] msgs = {
+                {"明日の集合は駅前でお願いします", "0"},
+                {"了解です", "0"},
+                {"15時でお願いします", "0"}};
+        lineScreen("ぼよーん", msgs);
+        settle(2000);
+        check(spoken().isEmpty(), "scroll-return baseline");
+        scrollEvent(1000);
+        scrollEvent(500); // 上方向（過去へ）
+        lineScreen("ぼよーん", new String[][]{
+                {"ずっと前の発言その一です", "0"},
+                {"ずっと前の発言その二です", "0"}});
+        settle(20000);
+        check(spoken().isEmpty(), "scroll-return past not read");
+        scrollEvent(1000); // 下方向（最下部へ戻る）
+        lineScreen("ぼよーん", msgs);
+        settle(3000);
+        check(spoken().isEmpty(), "scroll-return no re-read of seen short texts");
+    }
+
+    // 項目3＋一覧プレビュー: 一覧→最初に開いたトークで過去分を読まない
+    static void listThenFirstTalk() throws Exception {
+        freshService();
+        lineListScreen();
+        settle(2000);
+        check(spoken().isEmpty(), "list preview not read");
+        lineScreen("山田さん", new String[][]{
+                {"過去の発言その一です", "0"},
+                {"過去の発言その二です", "0"},
+                {"過去の発言その三です", "0"}});
+        settle(3000);
+        check(spoken().isEmpty(), "list-first-talk past and title not read");
+        lineScreen("山田さん", new String[][]{
+                {"過去の発言その一です", "0"},
+                {"過去の発言その二です", "0"},
+                {"過去の発言その三です", "0"},
+                {"その後の新着です", "0"}});
+        settle(3000);
+        check(countSpoken("その後の新着です") == 1,
+                "list-first-talk later new read");
+    }
+
+    // 項目3単体: 既読登録を消費した後にトーク名が初めて取れても過去分を読まない
+    static void titleAppearsLater() throws Exception {
+        freshService();
+        lineScreen(null, new String[][]{
+                {"過去の発言です", "0"}});
+        settle(2000);
+        check(spoken().isEmpty(), "title-later baseline without title");
+        lineScreen("山田さん", new String[][]{
+                {"過去の発言です", "0"},
+                {"別の過去の発言です", "0"}});
+        settle(3000);
+        check(spoken().isEmpty(), "title-later past and title not read");
+        lineScreen("山田さん", new String[][]{
+                {"過去の発言です", "0"},
+                {"別の過去の発言です", "0"},
+                {"その後の新着です", "0"}});
+        settle(3000);
+        check(countSpoken("その後の新着です") == 1, "title-later new read");
+    }
+
+    // 項目1: 再生終了通知が届く前にスキャン／ウォッチドッグが走っても
+    // 待機中の返信を取り出して消さない（currentAutoBlock ガード）
+    static void scanBeforeOnDoneKeepsQueue() throws Exception {
+        freshService();
+        museScreen("過去の返信なのだ。これは既読登録だけされるはずなのだ。");
+        settle(2000);
+        AudioManager.requestResult = AudioManager.AUDIOFOCUS_REQUEST_FAILED;
+        museScreen("過去の返信なのだ。これは既読登録だけされるはずなのだ。",
+                "返信いちなのだ、これは十分に長い返信の文章なのだ。",
+                "返信にいなのだ、これは十分に長い返信の文章なのだ。");
+        settle(3000);
+        java.lang.reflect.Field queueField =
+                SelectionReadService.class.getDeclaredField("pendingAutoQueue");
+        queueField.setAccessible(true);
+        List<?> queue = (List<?>) queueField.get(service);
+        check(queue.size() == 2, "onDone-race queue has 2 waiting: " + queue.size());
+        // 先頭が再生中（終了通知がまだ届いていない）状態を再現する:
+        // currentAutoBlock に再生中項目が残り、player は再生中でない。
+        Class<?> qbClass = Class.forName(
+                "jp.boibokun.tts.SelectionReadService$QueuedBlock");
+        java.lang.reflect.Constructor<?> ctor = qbClass.getDeclaredConstructor();
+        ctor.setAccessible(true);
+        Object playing = ctor.newInstance();
+        java.lang.reflect.Field textField = qbClass.getDeclaredField("text");
+        textField.setAccessible(true);
+        textField.set(playing, "再生中の返信なのだ。");
+        java.lang.reflect.Field currentField =
+                SelectionReadService.class.getDeclaredField("currentAutoBlock");
+        currentField.setAccessible(true);
+        currentField.set(service, playing);
+        java.lang.reflect.Field retryField =
+                SelectionReadService.class.getDeclaredField("focusRetryUntilMs");
+        retryField.setAccessible(true);
+        retryField.setLong(service, 0);
+        // キュー先頭を十分古くしてウォッチドッグ強制開始の対象にする
+        Object head = queue.get(0);
+        java.lang.reflect.Field enqueuedField =
+                qbClass.getDeclaredField("enqueuedMs");
+        enqueuedField.setAccessible(true);
+        enqueuedField.setLong(head, Handler.nowMs - 60000);
+        java.lang.reflect.Method tryStart =
+                SelectionReadService.class.getDeclaredMethod("tryStartQueuedAutoRead");
+        tryStart.setAccessible(true);
+        tryStart.invoke(service);
+        check(queue.size() == 2 && queue.get(0) == head,
+                "onDone-race tryStart does not take next item");
+        java.lang.reflect.Method watchdog =
+                SelectionReadService.class.getDeclaredMethod("runWatchdog");
+        watchdog.setAccessible(true);
+        watchdog.invoke(service);
+        check(queue.size() == 2 && queue.get(0) == head,
+                "onDone-race watchdog does not force-start next item");
+        check(currentField.get(service) == playing,
+                "onDone-race current block not overwritten");
+        // 終了通知が届いた（currentAutoBlock が消えた）後は通常どおり進む
+        currentField.set(service, null);
+        AudioManager.requestResult = AudioManager.AUDIOFOCUS_REQUEST_GRANTED;
+        tryStart.invoke(service);
+        settle(10000);
+        check(spoken().equals(Arrays.asList(
+                        "返信いちなのだ、これは十分に長い返信の文章なのだ。",
+                        "返信にいなのだ、これは十分に長い返信の文章なのだ。")),
+                "onDone-race both replies read after notification");
+    }
+
     public static void main(String[] args) throws Exception {
         callTest(15000);
         callTest(40000);
@@ -323,6 +507,11 @@ public class ServiceTest {
         sameTalkReturn();
         eightAtOnce();
         titleFirst();
+        returnAfter20sNoNew();
+        scrollUpReturnNoReread();
+        listThenFirstTalk();
+        titleAppearsLater();
+        scanBeforeOnDoneKeepsQueue();
         longGrowing();
         System.out.println("ALL PASS (service)");
     }

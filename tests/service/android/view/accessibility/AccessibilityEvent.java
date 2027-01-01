@@ -6,11 +6,13 @@ public class AccessibilityEvent {
     public static final int TYPE_VIEW_SCROLLED=4096;
     public static final int TYPE_WINDOW_CONTENT_CHANGED=2048;
     public int type; public String pkg;
+    public int scrollY=-1; public int maxScrollY=-1;
+    public int fromIndex=-1; public int toIndex=-1; public int itemCount=0;
     public int getEventType(){return type;}
     public CharSequence getPackageName(){return pkg;}
     public List<CharSequence> getText(){return Collections.emptyList();}
-    public int getFromIndex(){return -1;} public int getToIndex(){return -1;}
-    public int getScrollY(){return -1;} public int getMaxScrollY(){return -1;}
-    public int getItemCount(){return 0;}
+    public int getFromIndex(){return fromIndex;} public int getToIndex(){return toIndex;}
+    public int getScrollY(){return scrollY;} public int getMaxScrollY(){return maxScrollY;}
+    public int getItemCount(){return itemCount;}
     public AccessibilityNodeInfo getSource(){return null;}
 }

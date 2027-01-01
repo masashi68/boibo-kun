@@ -120,13 +120,17 @@ public class T {
         String longText = "これは三十文字を超える長いメッセージなので文脈では変わらないのだ";
         check(lineSeenKey(longText, "A").equals(lineSeenKey(longText, "B")),
               "C long text key ignores context");
-        check(isLineRepeatOccurrence(true, false, 60000, 0.8f, 0),
+        check(isLineRepeatOccurrence(true, false, 60000, 0.8f, 0, true, false),
               "C repeat at bottom after absence");
-        check(!isLineRepeatOccurrence(true, false, 60000, 0.8f, -1),
+        check(!isLineRepeatOccurrence(true, false, 60000, 0.8f, -1, true, false),
               "C upward scroll is not repeat");
-        check(isLineRepeatOccurrence(true, true, 60000, 0.8f, 0),
-              "C context-seen repeat after absence");
-        check(!isLineRepeatOccurrence(true, false, 1000, 0.8f, 0),
+        check(isLineRepeatOccurrence(true, true, 60000, 0.8f, 0, true, false),
+              "C context-seen repeat while watching continuously");
+        check(!isLineRepeatOccurrence(true, true, 60000, 0.8f, 0, false, false),
+              "C context-seen after scan gap (other app) is not repeat");
+        check(!isLineRepeatOccurrence(true, true, 60000, 0.8f, 0, true, true),
+              "C context-seen after up-scroll return is not repeat");
+        check(!isLineRepeatOccurrence(true, false, 1000, 0.8f, 0, true, false),
               "C still-visible is not repeat");
 
         // E: フォーカス失敗の再キュー判定（実経路はサービス実動テスト）

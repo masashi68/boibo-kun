@@ -249,6 +249,7 @@ public class SelectionReadService extends AccessibilityService {
     // 直近のスクロール（過去ログ判定用）。方向は 1=下方向（新しい方へ）、
     // -1=上方向（過去へ）、0=不明。
     private long lastScrollAtMs = 0;
+    private long lastUpScrollAtMs = 0; // 直近の上方向スクロール時刻
     private int lastScrollDirection = 0;
     private boolean lastScrollAtBottom = false;
     private int lastScrollY = -1;
@@ -410,18 +411,33 @@ public class SelectionReadService extends AccessibilityService {
     }
 
     /**
-     * 同じ短文の再送らしいか。本文だけの既読はあるが文脈付き既読が無く、
-     * しばらく画面に無かったものが画面下部に現れた場合だけ新発言とみなす。
-     * 上スクロールで過去分を表示した場合は再送にしない。
+     * 同じ短文の再送らしいか。しばらく画面に無かったものが画面下部に
+     * 現れた場合だけ新発言とみなす。上スクロールで過去分を表示した
+     * 場合は再送にしない。
+     * 直前の発言（文脈）まで同じで既読済み（contextSeen）の場合は、
+     * さらに次の両方を満たすときだけ再送とみなす:
+     * - LINEのスキャンが途切れていない（前回のLINEスキャンから
+     *   3秒以内）。別アプリに移って戻っただけの場合、見ていなかった
+     *   時間を「画面に無かった時間」に数えて既読の短文を読み直して
+     *   しまうため。
+     * - その短文を最後に見た後に上方向スクロールをしていない。
+     *   上へスクロールして過去分を見てから下へ戻った場合の再表示を
+     *   再送と誤認しないため。新着到着時の自動スクロール（下方向）は
+     *   除外条件にしない。
      */
     static boolean isLineRepeatOccurrence(boolean plainSeen, boolean contextSeen,
                                           long msSinceVisible, float centerY,
-                                          int scrollDirection) {
-        // 直前の発言（文脈）まで同じ場合も、しばらく画面に無かった
-        // 短文が画面下部に現れたら再送として読む（説明書どおり）。
-        // contextSeen は呼び出し側で既読を外す判定に使うだけ。
-        return plainSeen && msSinceVisible > 10000
-                && centerY >= 0.55f && scrollDirection >= 0;
+                                          int scrollDirection,
+                                          boolean scanContinuous,
+                                          boolean upScrollSinceVisible) {
+        if (!plainSeen || msSinceVisible <= 10000
+                || centerY < 0.55f || scrollDirection < 0) {
+            return false;
+        }
+        if (contextSeen && (!scanContinuous || upScrollSinceVisible)) {
+            return false;
+        }
+        return true;
     }
 
     private final LinkedHashMap<String, PendingBlock> pendingBlocks = new LinkedHashMap<>();
@@ -482,6 +498,7 @@ public class SelectionReadService extends AccessibilityService {
     // 新着をトーク切替と誤判定したり、同じトークへ戻ったときの
     // 新着を既読化したりするため）。
     private boolean lineFirstScanPending = true;
+    private long lastLineScanAtMs = 0; // 前回のLINEスキャン時刻（連続性判定用）
     private String currentLineTalkTitle;
     private boolean lineTalkBaselinePending = false;
     // 音声フォーカス失敗時の再試行（項目を消さずに待つ）
@@ -744,6 +761,7 @@ public class SelectionReadService extends AccessibilityService {
                 }
                 if (direction != 0) {
                     lastScrollDirection = direction;
+                    if (direction < 0) lastUpScrollAtMs = nowMs;
                 } else if (nowMs - lastScrollAtMs > 500) {
                     // 方向が取れないスクロールが単発で来たら、古い方向を
                     // 引き継がない（過去の上スクロールが新着到着時の
@@ -964,6 +982,10 @@ public class SelectionReadService extends AccessibilityService {
                         "再生フラグを強制リセット(直近スキャン "
                                 + timeLabel(lastScanAtMs) + ")", null);
                 player.forceReset();
+                // 強制リセットした項目の onDone はもう来ない（来ても
+                // 世代不一致で無視される）ため、再生中項目の記録も消す。
+                // 残すと tryStartQueuedAutoRead が二度と次を開始できない。
+                currentAutoBlock = null;
                 autoPlayingSinceMs = 0;
                 autoStopRequestedAtMs = 0;
                 playing = false;
@@ -1025,7 +1047,12 @@ public class SelectionReadService extends AccessibilityService {
         // フォーカス待ち（通話中）の間は強制開始しない。強制開始すると
         // フォーカス失敗で戻すための currentAutoBlock が無く、待って
         // いた返信が全部消えてしまうため。
+        // currentAutoBlock が残っている間は、再生終了通知（onDone）が
+        // まだ届いていない可能性がある。その間に次を取り出すと
+        // currentAutoBlock が上書きされ、遅れて届いた前の項目の
+        // フォーカス失敗が上書き後の項目を戻して前の項目が消える。
         if (!pendingAutoQueue.isEmpty() && !playing
+                && currentAutoBlock == null
                 && now >= focusRetryUntilMs) {
             QueuedBlock head = pendingAutoQueue.get(0);
             if (now - head.enqueuedMs > AUTO_STALL_MS) {
@@ -1240,6 +1267,27 @@ public class SelectionReadService extends AccessibilityService {
                     : getResources().getDisplayMetrics().heightPixels;
             long now = nowMs();
 
+            // LINEスキャンの連続性（前回から3秒以内か）。別アプリへ
+            // 移っている間はLINEをスキャンしないので、戻った直後の
+            // スキャンでは途切れている。既読の短文の再送判定で使う。
+            boolean lineScanContinuous = isLine && lastLineScanAtMs > 0
+                    && now - lastLineScanAtMs <= 3000;
+            if (isLine) {
+                lastLineScanAtMs = now;
+                // トーク一覧画面では新着プレビュー文を読まない
+                // （読むのはトーク画面を開いている間だけ）。一覧で
+                // 既読登録も消費しないので、次に開いたトークの過去分は
+                // トーク名検出時の既読登録で読まれない。
+                if (isLineListScreen(kept, screenHeight)) {
+                    if (periodic) {
+                        diagPeriodic(pkg, "LINE一覧画面のため読まない", null);
+                    } else {
+                        diag(pkg, "scan", "LINE一覧画面のため読まない", null);
+                    }
+                    return;
+                }
+            }
+
             // LINE短文の文脈（直上の発言・送信者ヒント）。同じ短文でも
             // 文脈が違えば別発言として既読判定できるようにする。
             java.util.IdentityHashMap<BlockInfo, String> lineContext =
@@ -1288,7 +1336,12 @@ public class SelectionReadService extends AccessibilityService {
                 boolean hasMessages = hasLineMessages(kept, screenHeight);
                 if (talkTitle != null) {
                     if (currentLineTalkTitle == null) {
+                        // トーク一覧から最初に開いたトーク等、トーク名を
+                        // 初めて取れた場合も既読登録する。一覧表示で
+                        // 初回の既読登録を使い切っていると、名前を入れる
+                        // だけでは過去の発言とトーク名を読んでしまう。
                         currentLineTalkTitle = talkTitle;
+                        lineTalkBaselinePending = true;
                     } else if (!talkTitle.equals(currentLineTalkTitle)) {
                         currentLineTalkTitle = talkTitle;
                         lineTalkBaselinePending = true;
@@ -1406,16 +1459,24 @@ public class SelectionReadService extends AccessibilityService {
                     Long prevVis = linePrevVisible.get(plainHash);
                     long msSinceVisible = prevVis == null
                             ? Long.MAX_VALUE : now - prevVis;
+                    // 同時刻の上スクロールも「見えなくなった原因」とみなす
+                    boolean upScrollSinceVisible = prevVis != null
+                            && lastUpScrollAtMs >= prevVis;
                     if (isLineRepeatOccurrence(plainSeen, contextSeen,
                             msSinceVisible, centerYRatio(info, screenHeight),
-                            lastScrollDirection)) {
+                            lastScrollDirection, lineScanContinuous,
+                            upScrollSinceVisible)) {
                         // 文脈まで同じで既読済みでも、再送として読み直す
                         if (contextSeen) {
                             seenHashes.remove(hash);
                             seenDirty = true;
                         }
                         diag(pkg, periodic ? "periodic" : "scan",
-                                "同じ短文の再送として読む", block);
+                                "同じ短文の再送として読む(文脈既読=" + contextSeen
+                                        + " スキャン連続=" + lineScanContinuous
+                                        + " 上スクロール後再表示="
+                                        + upScrollSinceVisible + " 不在"
+                                        + (msSinceVisible / 1000) + "秒)", block);
                     } else if (plainSeen && !contextSeen
                             && !pendingBlocks.containsKey(hash)
                             && countPlainOccurrences(kept, kind, plainHash) <= 1
@@ -2346,6 +2407,12 @@ public class SelectionReadService extends AccessibilityService {
     private void tryStartQueuedAutoRead() {
         if (pendingAutoQueue.isEmpty() || !isAutoEnabled()) return;
         if (player != null && player.isPlaying()) return;
+        // 再生終了通知（onDone）が届く前は次を開始しない。TextPlayer は
+        // isPlaying()=false にしてから onDone を post するため、その間に
+        // スキャンが走ると次の項目を取り出して currentAutoBlock を
+        // 上書きし、遅れて届いた前の項目のフォーカス失敗が上書き後の
+        // 項目をキューへ戻して、前の項目が消えてしまう。
+        if (currentAutoBlock != null) return;
         if (nowMs() < focusRetryUntilMs) return;
         QueuedBlock head = pendingAutoQueue.get(0);
         long now = nowMs();
@@ -3200,6 +3267,28 @@ public class SelectionReadService extends AccessibilityService {
             }
         }
         return count;
+    }
+
+    /**
+     * LINEのトーク一覧画面らしいか。ヘッダー領域に見出し「トーク」が
+     * あり、トーク画面の入力欄（「メッセージを入力」）が無い場合に
+     * 一覧とみなす。トーク名が「トーク」のトークでは入力欄があるため
+     * 一覧と誤判定しない。
+     */
+    private boolean isLineListScreen(List<BlockInfo> kept, int screenHeight) {
+        if (screenHeight <= 0) return false;
+        boolean headerTalk = false;
+        for (BlockInfo b : kept) {
+            String t = b.text.trim();
+            if (t.equals("メッセージを入力")) return false;
+            if (b.bounds != null
+                    && b.bounds.top <= screenHeight * 0.09f
+                    && b.bounds.bottom <= screenHeight * 0.14f
+                    && t.equals("トーク")) {
+                headerTalk = true;
+            }
+        }
+        return headerTalk;
     }
 
     /**
