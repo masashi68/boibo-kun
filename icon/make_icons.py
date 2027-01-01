@@ -1,12 +1,12 @@
 from PIL import Image
 import os
 
-SRC = "icon/media-generation-using-the-character-in-the-ref-0-9244def7-8f82-4104-b117-e60cffe99be7.webp"
+SRC = "icon/boibo-kun-icon.png"
 BASE = "."
 img = Image.open(SRC).convert("RGBA")
 print("source", img.size)
-# 原画PNG (リポジトリ用)
-img.save(os.path.join(BASE, "icon", "boibo-kun-icon.png"))
+# 原画はリポジトリ同梱の icon/boibo-kun-icon.png そのもの。
+# SRC自身への再保存は自己上書きになるため行わない。
 # 角の白を避けるため中央92%を切り取る
 w, h = img.size
 m = int(min(w, h) * 0.04)

@@ -39,6 +39,12 @@ class TextPlayer {
     private static final float DUCK_VOLUME = 0.2f;
     private static final Handler MAIN_HANDLER = new Handler(Looper.getMainLooper());
 
+    /** 音声フォーカスを取れない／再生中に失った（通話中・着信など）。
+     * 呼び出し側は項目を消さず、時間を空けて再試行できる。 */
+    static final class FocusUnavailableException extends RuntimeException {
+        FocusUnavailableException(String message) { super(message); }
+    }
+
     interface Listener {
         /** 再生進捗（任意スレッドから呼ばれる）。 */
         default void onProgress(int index, int total) { }
@@ -51,6 +57,8 @@ class TextPlayer {
         final long id;
         final Listener listener;
         volatile boolean stopRequested = false;
+        volatile boolean focusLost = false;
+        volatile boolean userStopped = false;
         volatile AudioTrack track;
         volatile boolean ducked = false;
         // focusRequest / focusAbandoned は this で同期して読み書きする
@@ -121,6 +129,7 @@ class TextPlayer {
             Session old = current;
             current = session;
             if (old != null) {
+                old.userStopped = true;
                 // 旧再生を止める。旧スレッドの後始末は旧セッション分だけに
                 // 閉じているので、新しい再生には影響しない。
                 // フォーカス取得中の旧スレッドと直列化するため lock 内で行う
@@ -137,6 +146,7 @@ class TextPlayer {
             session = current;
         }
         if (session != null) {
+            session.userStopped = true;
             stopSession(session);
         }
     }
@@ -153,6 +163,7 @@ class TextPlayer {
             current = null;
         }
         if (session != null) {
+            session.userStopped = true;
             stopSession(session);
         }
     }
@@ -244,11 +255,19 @@ class TextPlayer {
                 }
             }
         } catch (Exception e) {
-            if (!session.stopRequested) {
+            if (e instanceof FocusUnavailableException) {
+                error = e;
+            } else if (!session.stopRequested) {
                 Log.e(TAG, "text player failed", e);
                 error = e;
             }
         } finally {
+            if (error == null && session.focusLost && !session.userStopped) {
+                // 着信等で止まった分は失敗として伝え、呼び出し側で
+                // 項目を保持して再試行できるようにする。
+                error = new FocusUnavailableException(
+                        "再生中に音声フォーカスを失いました（着信など）");
+            }
             releaseTrack(session);
             abandonFocus(session);
             boolean notify;
@@ -296,7 +315,7 @@ class TextPlayer {
             int result = audioManager.requestAudioFocus(request);
             if (result != AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
                 abandonFocus(session);
-                throw new IllegalStateException(
+                throw new FocusUnavailableException(
                         "音声フォーカスを取得できませんでした（通話中など）");
             }
             if (session.stopRequested) {
@@ -311,6 +330,7 @@ class TextPlayer {
             case AudioManager.AUDIOFOCUS_LOSS:
             case AudioManager.AUDIOFOCUS_LOSS_TRANSIENT:
                 // 通話着信など。重ねて鳴らさず、この再生を止める
+                session.focusLost = true;
                 stopSession(session);
                 break;
             case AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK:

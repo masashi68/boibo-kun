@@ -249,6 +249,14 @@ public class MainActivity extends Activity {
         ownSwitch.setOnCheckedChangeListener((v, checked) -> autoPrefs.edit()
                 .putBoolean(SelectionReadService.AUTO_OWN_KEY, checked).apply());
         layout.addView(ownSwitch);
+        Switch diagLineSwitch = new Switch(this);
+        diagLineSwitch.setText("LINE本文を診断ログに残す（既定オフ: 文字数だけ残す）");
+        diagLineSwitch.setChecked(autoPrefs.getBoolean(
+                SelectionReadService.DIAG_LINE_BODY_KEY, false));
+        diagLineSwitch.setOnCheckedChangeListener((v, checked) -> autoPrefs.edit()
+                .putBoolean(SelectionReadService.DIAG_LINE_BODY_KEY, checked)
+                .apply());
+        layout.addView(diagLineSwitch);
         TextView autoNote = new TextView(this);
         autoNote.setText("※実験機能です。常駐読み上げ（ユーザー補助）が有効なときだけ働きます。"
                 + "Museアプリの画面に表示された文字を拾う方式のため、"
