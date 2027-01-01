@@ -1,0 +1,65 @@
+plugins {
+    id 'com.android.application'
+}
+
+android {
+    namespace 'jp.boibokun.tts'
+    compileSdk 35
+    buildToolsVersion '35.0.0'
+
+    defaultConfig {
+        applicationId 'jp.boibokun.tts'
+        minSdk 26
+        targetSdk 35
+        versionCode 16
+        versionName '0.4.9'
+        ndk {
+            abiFilters 'arm64-v8a'
+        }
+    }
+
+    buildTypes {
+        debug {
+            minifyEnabled false
+        }
+        release {
+            minifyEnabled false
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+
+    packaging {
+        jniLibs {
+            // libvoicevox_onnxruntime.so を実ファイルとして展開し、パスで渡せるようにする
+            useLegacyPackaging true
+        }
+        resources {
+            excludes += ['META-INF/INDEX.LIST', 'META-INF/*.SF', 'META-INF/*.DSA', 'META-INF/*.RSA']
+        }
+    }
+
+    androidResources {
+        // 音声モデルは再圧縮しない
+        noCompress += ['vvm']
+    }
+}
+
+dependencies {
+    implementation files('libs/voicevoxcore-android-0.17.3.aar')
+    implementation files('libs/gson-2.10.1.jar')
+    implementation files('libs/jakarta.validation-api-3.0.2.jar')
+    implementation files('libs/jakarta.annotation-api-2.1.1.jar')
+    implementation files('libs/kotlin-stdlib-1.9.10.jar')
+    implementation files('libs/kotlin-stdlib-jdk8-1.9.10.jar')
+    implementation files('libs/annotations-13.0.jar')
+}
+
+// このVMではJavaプロセス間のTCP接続が塞がれているため、javacを同プロセスで実行する
+tasks.withType(JavaCompile).configureEach {
+    options.fork = false
+    options.incremental = false
+}

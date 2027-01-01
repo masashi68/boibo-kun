@@ -1,0 +1,20 @@
+# ビルド生成物
+app/build/
+build/
+.gradle/
+local.properties
+
+# 署名鍵・APK
+*.keystore
+*.jks
+*.apk
+*.aab
+
+# setup-deps.sh で取得する大容量依存
+app/libs/*.aar
+app/libs/*.jar
+app/src/main/assets/model/*.vvm
+app/src/main/assets/dict/open_jtalk_dic_utf_8-1.11/
+app/src/main/jniLibs/arm64-v8a/*.so
+downloads/
+local-maven/
