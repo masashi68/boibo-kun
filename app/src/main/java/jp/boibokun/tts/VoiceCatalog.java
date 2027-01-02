@@ -170,9 +170,22 @@ final class VoiceCatalog {
         return null;
     }
 
-    /** クレジット表記。もち子さんのみ規約指定の表記が異なる。 */
+    /**
+     * クレジット表記。VOICEVOX公式のキャラクター情報（voicevox_resource の
+     * policy.md、2027-01-02に確認）が指定する書き方に合わせる。ほとんどは
+     * 「VOICEVOX:キャラ名」で、次のキャラだけ違う。
+     */
     static String creditFor(String character) {
-        if ("もち子さん".equals(character)) return "VOICEVOX:もち子(cv 明日葉よもぎ)";
-        return "VOICEVOX:" + character;
+        switch (character) {
+            case "もち子さん": return "VOICEVOX:もち子(cv 明日葉よもぎ)";
+            case "Voidoll": return "VOICEVOX:Voidoll(CV:丹下桜)";
+            case "ユーレイちゃん": return "VOICEVOX:ユーレイちゃん(CV:神崎零)";
+            case "里石ユカ": return "VOICEVOX:里石ユカ（つぼみ）";
+            case "女声1": case "女声2": case "女声3":
+            case "女声4": case "女声5": case "女声6":
+            case "男声1": case "男声2": case "男声3":
+                return "VOICEVOX Nemo"; // だれの声かは書かない
+            default: return "VOICEVOX:" + character;
+        }
     }
 }

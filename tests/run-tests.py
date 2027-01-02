@@ -13,6 +13,8 @@ Androidが音を受け取って鳴らす動きの代わりを置いて実コー�
 置いて登録した言葉の効き方を調べる。
 声を混ぜる機能（tests/mix/）は、混ぜてよい相手の決まりと、準備から
 読み上げまでを、合成の代用品とつないで調べる。
+LINEの顔文字と絵文字（tests/line/）は、外すものと、外してはいけない
+普通のかっこや式を調べる。
 画面（tests/ui/）は、状態の言葉とキャラ検索のほか、画面の登録漏れと
 版の番号の食い違いを調べる。
 使い方: python3 tests/run-tests.py
@@ -792,11 +794,21 @@ with tempfile.TemporaryDirectory() as d:
     subprocess.run([JAVAC, "-encoding", "UTF-8"] + sources, cwd=pd, check=True)
     subprocess.run([JAVA, "jp.boibokun.tts.PlayerTest"], cwd=pd, check=True)
 
+    # ---- LINEの文から顔文字と絵文字を外す ----
+    ld = os.path.join(d, "line")
+    shutil.copytree(os.path.join(ROOT, "tests", "line"), ld)
+    shutil.copy(os.path.join(ROOT, JAVA_DIR, "LineSpeech.java"),
+                os.path.join(ld, "jp/boibokun/tts", "LineSpeech.java"))
+    subprocess.run([JAVAC, "-encoding", "UTF-8", "jp/boibokun/tts/LineSpeech.java",
+                    "jp/boibokun/tts/LineSpeechTest.java"], cwd=ld, check=True)
+    subprocess.run([JAVA, "jp.boibokun.tts.LineSpeechTest"], cwd=ld, check=True)
+
     # ---- SelectionReadService 本体の実動テスト（スタブ＋仮想時計） ----
     sd = os.path.join(d, "service")
     shutil.copytree(os.path.join(ROOT, "tests", "service"), sd)
     for name in ["SelectionReadService.java", "TextPlayer.java",
-                 "VoiceTuning.java", "VoiceMix.java"]:
+                 "VoiceTuning.java", "VoiceMix.java",
+                 "LineSpeech.java", "LineReply.java"]:
         shutil.copy(os.path.join(
             ROOT, "app/src/main/java/jp/boibokun/tts", name),
             os.path.join(sd, "jp/boibokun/tts", name))

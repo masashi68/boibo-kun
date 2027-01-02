@@ -1988,7 +1988,8 @@ public class ServiceTest {
                 {"自分", "自分の発言なのだ"}, {"佐藤", "最後の発言です"}};
         List<String[]> rows = new ArrayList<>();
         rows.add(old);
-        String[] want = {"鈴木、一つ目の発言です", "二つ目の発言です", "佐藤、返信の発言です",
+        String[] want = {"鈴木、一つ目の発言です", "二つ目の発言です",
+                "佐藤から鈴木へのリプライ。返信の発言です",
                 "続きの発言です", "", "最後の発言です"};
         for (int i = 0; i < add.length; i++) {
             AudioTrack.SPOKEN.clear();
@@ -2129,6 +2130,307 @@ public class ServiceTest {
 
     static boolean museSilent;
 
+    // ---- v0.6.29: LINEのリプライ・顔文字・絵文字 ----
+
+    /** 吹き出しの枠が部品として渡ってくるか（実機でどちらかは未確認）。 */
+    static boolean talkBoxes = false;
+
+    /**
+     * 実機の画面（2027-01-02）の位置に合わせたトーク画面。文字の部品は文字の
+     * 長さの幅しか無い。rows は {名前, 本文, 引用の名前, 引用の文}。名前が空
+     * なら同じ人の続き、"自分" なら自分の発言（右寄せ）。引用の名前が null なら
+     * 名前の行が見えない。title が1対1なら名前は出ない。up は上へずらす量。
+     */
+    static void talk(String title, int up, String[]... rows) {
+        AccessibilityNodeInfo root = node(LINE, "", 0, 0, 1080, 2400);
+        int y = 2100 + up;
+        for (String[] r : rows) y -= height(r);
+        for (String[] r : rows) {
+            boolean mine = r[0].equals("自分");
+            if (!mine && !r[0].isEmpty()) {
+                root.children.add(row(descNode(LINE, r[0] + "のプロフィール画像", 22, y, 105, y + 83), "android.widget.ImageView"));
+                root.children.add(node(LINE, r[0], 122, y, 122 + r[0].length() * 30, y + 32));
+            }
+            int top = y + 50;
+            boolean quote = r.length > 3;
+            int wide = Math.max(width(r[1], 42), quote ? 80 + Math.max(width(r[2], 35), width(r[3], 33)) : 0);
+            int left = mine ? 1044 - 76 - wide : 118;
+            int bottom = y + height(r) - 10;
+            AccessibilityNodeInfo in = root;
+            if (talkBoxes) {
+                in = node(LINE, "", left, top, left + 76 + wide, bottom);
+                in.className = "android.widget.FrameLayout";
+                root.children.add(in);
+            }
+            if (quote) {
+                int q = top + 20;
+                if (r[2] != null) in.children.add(node(LINE, r[2], left + 116, q, left + 116 + width(r[2], 35), q + 46));
+                int lines = r[3].length() > 15 ? 2 : 1;
+                in.children.add(node(LINE, r[3], left + 116, q + 48, left + 116 + width(r[3], 33), q + 48 + 42 * lines));
+                if (r[3].equals("写真")) in.children.add(row(descNode(LINE, "", left + 400, q, left + 500, q + 90), "android.widget.ImageView"));
+                top += 145 + 42 * (lines - 1);
+            }
+            if (r[1].equals("画像")) {
+                // 写真での返信は、文の代わりに大きな画像が付く（実機での形は未確認）
+                in.children.add(row(descNode(LINE, "", left + 34, top + 20, left + 334, bottom - 10), "android.widget.ImageView"));
+            } else {
+                in.children.add(node(LINE, r[1], left + 36, top + 20, left + 36 + width(r[1], 42), bottom - 20));
+            }
+            root.children.add(node(LINE, "12:16", mine ? left - 70 : left + 90 + wide, bottom - 40,
+                    mine ? left - 10 : left + 150 + wide, bottom - 10));
+            y += height(r);
+        }
+        // 画面の外（上）へ出た部品と、見出しの下に隠れた部品は渡さない
+        root.children.removeIf(n -> n.bounds.top < 260);
+        root.children.add(node(LINE, title, 190, 180, 710, 230));
+        AccessibilityNodeInfo input = node(LINE, "メッセージを入力", 380, 2236, 850, 2310);
+        input.editable = true;
+        root.children.add(input);
+        AccessibilityService.root = root;
+        event(LINE);
+    }
+
+    static AccessibilityNodeInfo row(AccessibilityNodeInfo n, String className) {
+        n.className = className;
+        return n;
+    }
+
+    static int width(String s, int each) {
+        return s == null ? 0 : Math.min(s.length() * each, 560);
+    }
+
+    static int height(String[] r) {
+        int body = r[1].equals("画像") ? 300 : 92 + 50 * (r[1].length() * 42 / 561);
+        return 60 + body + (r.length > 3 ? 145 + (r[3].length() > 15 ? 42 : 0) : 0);
+    }
+
+    static String said() {
+        return String.join("", spoken());
+    }
+
+    /** 前の画面を既読にしてから rows を1つずつ足し、読んだ文を比べる。want が空なら読まない。 */
+    static void talkSays(String name, String title, String[][] old, String[][] rows, String... want) throws Exception {
+        for (boolean boxes : new boolean[]{false, true}) {
+            talkBoxes = boxes;
+            freshService();
+            List<String[]> shown = new ArrayList<>(Arrays.asList(old));
+            talk(title, 0, shown.toArray(new String[0][]));
+            settle(4000);
+            check(spoken().isEmpty(), name + " baseline: " + spoken());
+            for (int i = 0; i < rows.length; i++) {
+                AudioTrack.SPOKEN.clear();
+                shown.add(rows[i]);
+                talk(title, 0, shown.toArray(new String[0][]));
+                settle(4000);
+                check(said().equals(want[i]), name + (boxes ? " (with boxes) " : " ") + i + ": " + spoken());
+            }
+        }
+    }
+
+    static final String GROUP = "集まり(492)";
+
+    // リプライは「誰から誰へ」と本文だけを読み、引用された文は読まない
+    static void lineReplies() throws Exception {
+        String[][] intro = {{"鈴木", "佐藤", "鈴木から佐藤へのリプライ。"}, {"", "佐藤", "佐藤へのリプライ。"},
+                {"鈴木", "", "鈴木からのリプライ。"}, {"", "", "リプライ。"},
+                // 長い名前は、読点の所で先に鳴らし始める
+                {"とても長い名前の人", "もっと長い名前の人さん", "とても長い名前の人から、もっと長い名前の人さんへのリプライ。"}};
+        for (String[] i : intro) {
+            check(SelectionReadService.replyIntro(i[0], i[1]).equals(i[2]), "reply intro " + i[2]);
+        }
+        check(TextPlayer.playUnits(intro[4][2]).get(0).equals("とても長い名前の人から、"), "long reply intro starts early");
+        String[][] old = {{"鈴木", "いちごの方が好きです"}, {"佐藤", "前からある発言です"}};
+        talkSays("reply", GROUP, old, new String[][]{
+                {"佐藤", "はい", "鈴木", "いちごの方が好きです"},       // 短い返信
+                {"", "それな", "鈴木", "いちごの方が好きです"},         // 同じ人が続けて返信
+                {"", "返信ではない続きです"},
+                {"鈴木", "りんごがいいと言ったのは誰ですか", "佐藤", "はい"},
+                {"佐藤", "名前が要る発言です"},
+                {"高橋🌸", "写真への返信", "佐藤(´・ω・`)", "写真"},
+                {"高橋🌸", "スタンプへの返信", "知らない人", "スタンプ"},
+                {"高橋🌸", "絵文字への返信", "鈴木", "😊😊"},
+                {"高橋🌸", "顔文字への返信", "鈴木", "(^^)"},
+                {"高橋🌸", "長い文への返信", "鈴木", "これはとても長い発言で、引用の中では途中で切れて表示されるのだ…"},
+                {"高橋🌸", "改行への返信", "鈴木", "買い物\n牛乳\n卵"},
+                {"鈴木", "自分で自分に返信", "鈴木", "いちごの方が好きです"},
+                {"鈴木", "名前の行が見えない返信", null, "いちごの方が好きです"},
+                {"佐藤", "画像", "鈴木", "この店の写真ある？"}},
+                "佐藤から鈴木へのリプライ。はい", "佐藤から鈴木へのリプライ。それな", "返信ではない続きです",
+                "鈴木から佐藤へのリプライ。りんごがいいと言ったのは誰ですか", "佐藤、名前が要る発言です",
+                "高橋から佐藤へのリプライ。写真への返信", "高橋から知らない人へのリプライ。スタンプへの返信",
+                "高橋から鈴木へのリプライ。絵文字への返信", "高橋から鈴木へのリプライ。顔文字への返信",
+                "高橋から鈴木へのリプライ。長い文への返信", "高橋から鈴木へのリプライ。改行への返信",
+                "鈴木から鈴木へのリプライ。自分で自分に返信", "鈴木からのリプライ。名前の行が見えない返信",
+                "佐藤から鈴木へのリプライ。画像");
+        check(!diagLog().contains("鈴木") && !diagLog().contains("佐藤"), "reply names not in diag");
+        check(diagLog().contains("リプライ(相手の名前なし)"), "reply noted in diag: " + normalDiagLog());
+        // 1対1のトークでは、送った人の名前が画面に出ないので、相手だけ言う
+        talkSays("reply private", "山田さん", new String[][]{{"", "前からある発言です"}}, new String[][]{
+                {"", "はい", "田中", "明日は何時に行けばいいですか"}, {"", "返信ではない発言です"},
+                {"自分", "うん", "山田さん", "返信ではない発言です"}, {"", "最後の発言です"}},
+                "田中へのリプライ。はい", "返信ではない発言です", "", "最後の発言です");
+        // 自分のリプライは読まない（短い本文は右端まで届かないので、位置では見分けにくい）
+        talkSays("own reply", GROUP, old, new String[][]{
+                {"自分", "はい", "鈴木", "いちごの方が好きです"}, {"自分", "長めの自分の返信です、どうでしょうか", "佐藤", "はい"},
+                {"佐藤", "自分への返信です", "田中", "はい"}},
+                "", "", "佐藤から田中へのリプライ。自分への返信です");
+    }
+
+    // 「自分の文章も読む」がオンなら、自分のリプライも相手の名前から読む
+    static void lineOwnReplyReadAloud() throws Exception {
+        talkBoxes = false;
+        freshService();
+        SharedPreferences.get("auto_read").edit().putBoolean("muse_auto_read_own", true).apply();
+        String[] old = {"鈴木", "前からある発言です"};
+        talk(GROUP, 0, old);
+        settle(4000);
+        talk(GROUP, 0, old, new String[]{"自分", "はい", "鈴木", "前からある発言です"});
+        settle(5000);
+        check(said().equals("鈴木へのリプライ。はい"), "own reply when reading own: " + spoken());
+    }
+
+    // 画面から消えて時間がたった発言の引用も、同じ文の再送とみなして読まない。
+    // 引用のせいで、同時に届いた上の新着を読み落とさない。
+    static void lineReplyToOldMessage() throws Exception {
+        for (boolean boxes : new boolean[]{false, true}) {
+            talkBoxes = boxes;
+            freshService();
+            String longOld = "ずっと前に届いていた、三十文字を超える長めの発言なのだ。今はもう見えない。";
+            String[] a = {"鈴木", longOld}, b = {"佐藤", "短い昔の発言"}, c = {"佐藤", "間の発言です"};
+            talk(GROUP, 0, a, b);
+            settle(4000);
+            talk(GROUP, 0, c);
+            settle(30000);
+            AudioTrack.SPOKEN.clear();
+            talk(GROUP, 0, c, new String[]{"高橋", "同時に届いた新しい発言です"}, new String[]{"佐藤", "うん", "鈴木", longOld},
+                    new String[]{"鈴木", "そう", "佐藤", "短い昔の発言"});
+            settle(15000);
+            check(said().equals("高橋、同時に届いた新しい発言です佐藤から鈴木へのリプライ。うん鈴木から佐藤へのリプライ。そう"),
+                    "reply to an old message: " + spoken());
+        }
+    }
+
+    // 似た位置に並ぶだけの、リプライでない発言は「リプライ」と言わない
+    static void lineNotReply() throws Exception {
+        for (int left : new int[]{200, 234, 260}) {
+            talkBoxes = false;
+            freshService();
+            AccessibilityNodeInfo[] uppers = {
+                    node(LINE, "右寄せの自分の長い発言です、画面の左のほうまで届いています", left, 1900, 1000, 2000),
+                    node(LINE, "鈴木さんがグループに参加しました、よろしく", left, 1940, 1080 - left, 1980)};
+            for (int i = 0; i < uppers.length; i++) {
+                freshService();
+                talk("山田さん", 0, new String[]{"", "前からある発言です"});
+                settle(4000);
+                talk("山田さん", 0, new String[]{"", "新しい発言です"});
+                AccessibilityService.root.children.add(uppers[i]);
+                event(LINE);
+                settle(8000);
+                check(!said().contains("リプライ") && said().contains("新しい発言です"),
+                        "not a reply " + left + "/" + i + ": " + spoken());
+            }
+        }
+    }
+
+    // さかのぼって見える昔のリプライは、戻ったときも含めて読まない
+    static void lineReplyHistory() throws Exception {
+        for (boolean boxes : new boolean[]{false, true}) {
+            talkBoxes = boxes;
+            freshService();
+            String[][] all = new String[24][];
+            String[] who = {"鈴木", "佐藤", "高橋"};
+            for (int i = 0; i < all.length; i++) {
+                all[i] = i % 2 == 0 ? new String[]{who[i % 3], i % 4 == 0 ? "うん" : "昔の返信その" + i, who[(i + 1) % 3], "昔の発言その" + (i - 1)}
+                        : new String[]{who[i % 3], "昔の発言その" + i};
+            }
+            talk(GROUP, 0, all);
+            settle(8000);
+            int at = 0;
+            for (int step : new int[]{300, 500, 700, 900, -600, -900, -900, 800, 1200, -2000}) {
+                scrollEvent(step > 0 ? 50_000 - at : 50_001 - at - step);
+                at = Math.max(0, at + step);
+                talk(GROUP, at, all);
+                settle(3000);
+                check(spoken().isEmpty(), "reply history at " + at + ": " + spoken());
+            }
+            String[][] more = Arrays.copyOf(all, all.length + 1);
+            more[all.length] = new String[]{"佐藤", "新しい返信です", "高橋", "昔の発言その5"};
+            talk(GROUP, 0, more);
+            settle(5000);
+            check(said().equals("佐藤から高橋へのリプライ。新しい返信です"), "new reply after history: " + spoken());
+        }
+    }
+
+    // 顔文字と絵文字は読まない。それだけの発言は名前も読まず、次の人の名前もずれない
+    static void lineFacesAndEmoji() throws Exception {
+        String[][] old = {{"鈴木", "前からある発言です"}};
+        talkSays("faces", GROUP, old, new String[][]{
+                {"鈴木", "ありがとう(´・ω・`)😊"}, {"佐藤", "(*´ω｀*)"}, {"鈴木", "助かった❤️また明日ね^^"},
+                {"佐藤", "👍👍"}, {"佐藤", "1️⃣2️⃣3️⃣"}, {"佐藤", "（明日）も(3人)で行く(^^)/"}, {"", "m(_ _)m"}, {"", "行ける❓"},
+                {"鈴木", "(^o^)", "佐藤", "行ける❓"}, {"鈴木", "行くよ(^o^)", "佐藤", "行ける❓"}, {"佐藤", "（笑）"}},
+                "鈴木、ありがとう", "", "助かった また明日ね", "", "", "佐藤、（明日）も(3人)で行く", "", "行ける？",
+                "", "鈴木から佐藤へのリプライ。行くよ", "佐藤、（笑）");
+        // 同じ顔文字だけの発言が続いても、まとめて届いても、読まない
+        talkBoxes = false;
+        freshService();
+        talk(GROUP, 0, old);
+        settle(4000);
+        talk(GROUP, 0, old[0], new String[]{"佐藤", "(^^)"}, new String[]{"鈴木", "(^^)"}, new String[]{"佐藤", "最初に読む発言です"},
+                new String[]{"鈴木", "(T_T)"}, new String[]{"佐藤", "続けて読む発言です"});
+        settle(12000);
+        check(said().equals("佐藤、最初に読む発言です続けて読む発言です"), "faces in a batch: " + spoken());
+        // 顔文字だけが違う同じ文は、別の発言として両方読む
+        AudioTrack.SPOKEN.clear();
+        freshService();
+        talk(GROUP, 0, old);
+        settle(4000);
+        String[] x = {"佐藤", "了解です(^^)"}, y = {"佐藤", "了解です(T_T)"};
+        talk(GROUP, 0, old[0], x);
+        settle(4000);
+        talk(GROUP, 0, old[0], x, y);
+        settle(4000);
+        check(said().equals("佐藤、了解です了解です"), "same words with different faces: " + spoken());
+        // 読まなかったことは診断に1回残す。前からあるものは残さない
+        for (String face : new String[]{"(>_<)", "(´・ω・`)", "😊"}) {
+            freshService();
+            String[] past = {"鈴木", "(^^)"}, past2 = {"鈴木", "(*´ω｀*)"};
+            talk(GROUP, 0, old[0], past, past2);
+            settle(4000);
+            check(!diagLog().contains("顔文字・絵文字だけ"), "old faces not noted in diag");
+            talk(GROUP, 0, old[0], past, past2, new String[]{"佐藤", face});
+            settle(3000);
+            check(countOccurrences(normalDiagLog(), "顔文字・絵文字だけのため読まない") == 1 && !normalDiagLog().contains(face),
+                    "face only noted once in diag: " + face + "\n" + normalDiagLog());
+        }
+    }
+
+    // 読み始めまでの時間は、顔文字が無い文と変わらない
+    static void lineFaceKeepsSpeed() throws Exception {
+        long[] took = new long[2];
+        String[] bodies = {"明日の集合は九時です。", "明日の(^^)集合は九時です。"};
+        for (int i = 0; i < 2; i++) {
+            talkBoxes = false;
+            freshService();
+            talk(GROUP, 0, new String[]{"鈴木", "前からある発言です"});
+            settle(4000);
+            long t0 = Handler.nowMs;
+            talk(GROUP, 0, new String[]{"鈴木", "前からある発言です"}, new String[]{"鈴木", bodies[i]});
+            while (spoken().isEmpty() && Handler.nowMs - t0 < 5000) settle(50);
+            took[i] = Handler.nowMs - t0;
+        }
+        check(took[0] == took[1] && took[0] < 1000, "start time with a face: " + took[0] + "ms / " + took[1] + "ms");
+    }
+
+    // Museでは、顔文字も絵文字も今までどおり渡す
+    static void museKeepsFaces() throws Exception {
+        freshService();
+        museScreen("前からある返事なのだ。ここは読まないのだ。");
+        settle(3000);
+        museScreen("前からある返事なのだ。ここは読まないのだ。", "新しい返事なのだ(^^)😊これは最後まで読むのだ。");
+        settle(6000);
+        check(said().contains("(^^)😊"), "muse text is unchanged: " + spoken());
+    }
+
     public static void main(String[] args) throws Exception {
         callTest(15000);
         callTest(40000);
@@ -2192,6 +2494,14 @@ public class ServiceTest {
         lineNoNameInPrivateTalk();
         linePreviewBar();
         lineReactionLabel();
+        lineReplies();
+        lineOwnReplyReadAloud();
+        lineReplyToOldMessage();
+        lineNotReply();
+        lineReplyHistory();
+        lineFacesAndEmoji();
+        lineFaceKeepsSpeed();
+        museKeepsFaces();
         System.out.println("ALL PASS (service)");
     }
 }
