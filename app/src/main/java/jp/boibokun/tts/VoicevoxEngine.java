@@ -37,8 +37,6 @@ final class VoicevoxEngine {
     private static final String TAG = "BoiboKun";
     static final int STYLE_ID = 3; // ずんだもん ノーマル
     static final int SAMPLE_RATE = 24000;
-    /** 疑問文の語尾を上げるか。丸ごと作るときと少しずつ作るときで揃える。 */
-    private static final boolean INTERROGATIVE_UPSPEAK = false;
 
     private static VoicevoxEngine instance;
     private final Synthesizer synthesizer;
@@ -219,9 +217,11 @@ final class VoicevoxEngine {
      *
      * @param speechRate Android TTS の速度 (100 = 等速, 166 = 1.66倍)
      * @param pitch      Android TTS のピッチ (100 = 標準)
+     * @param tuning     声の調整
      */
-    synchronized byte[] synthesizePcm(String text, int speechRate, int pitch) throws Exception {
-        return synthesizePcmForEntry(text, speechRate, pitch, usableEntry());
+    synchronized byte[] synthesizePcm(String text, int speechRate, int pitch,
+                                      VoiceTuning tuning) throws Exception {
+        return synthesizePcmForEntry(text, speechRate, pitch, tuning, usableEntry());
     }
 
     /**
@@ -256,13 +256,14 @@ final class VoicevoxEngine {
     }
 
     /** 1文の抑揚を決め、音にする直前まで作る（丸ごと合成するよりずっと軽い）。 */
-    synchronized Speech prepare(String text, int speechRate, int pitch) throws Exception {
+    synchronized Speech prepare(String text, int speechRate, int pitch,
+                                VoiceTuning tuning) throws Exception {
         long t0 = System.nanoTime();
         VoiceCatalog.Entry entry = usableEntry();
         ensureEntryLoaded(entry);
         AudioFeature feature = synthesizer.createAudioFeature(
-                createQuery(text, speechRate, pitch, entry), entry.styleId)
-                .interrogativeUpspeak(INTERROGATIVE_UPSPEAK).perform();
+                        createQuery(text, speechRate, pitch, tuning, entry), entry.styleId)
+                .interrogativeUpspeak(tuning.upspeak).perform();
         Speech speech = new Speech(feature, entry, text.length(), speechRate);
         speech.workNs = System.nanoTime() - t0;
         return speech;
@@ -295,13 +296,14 @@ final class VoicevoxEngine {
      * 試聴で別モデルに切り替わっても、次回の通常合成で選択中の声に戻る。
      */
     synchronized byte[] synthesizePcmForEntry(String text, int speechRate, int pitch,
+                                              VoiceTuning tuning,
                                               VoiceCatalog.Entry entry) throws Exception {
         long t0 = System.nanoTime();
         int styleId = entry.styleId;
         ensureEntryLoaded(entry);
-        AudioQuery query = createQuery(text, speechRate, pitch, entry);
+        AudioQuery query = createQuery(text, speechRate, pitch, tuning, entry);
         byte[] wav = synthesizer.synthesis(query, styleId)
-                .interrogativeUpspeak(INTERROGATIVE_UPSPEAK).perform();
+                .interrogativeUpspeak(tuning.upspeak).perform();
         byte[] pcm = extractPcm(wav);
         recordSynth(text.length(), (System.nanoTime() - t0) / 1_000_000,
                 pcm.length / 2.0 / SAMPLE_RATE, speechRate);
@@ -309,22 +311,10 @@ final class VoicevoxEngine {
     }
 
     private AudioQuery createQuery(String text, int speechRate, int pitch,
+                                   VoiceTuning tuning,
                                    VoiceCatalog.Entry entry) throws Exception {
         AudioQuery query = synthesizer.createAudioQuery(text, entry.styleId);
-        double speed = speechRate / 100.0;
-        if (speed < 0.5) speed = 0.5;
-        // 上限は画面設定の最大300%に合わせる。VOICEVOX CORE 0.17.3 の
-        // AudioQuery.validate() が speedScale に課すのは「負・NaN・±infinity
-        // でないこと」だけで、2.0超も許容される（同梱core-srcのAudioQuery.java）。
-        if (speed > 3.0) speed = 3.0;
-        query.speedScale = speed;
-        double pitchScale = (pitch / 100.0 - 1.0) * 0.2;
-        if (pitchScale < -0.15) pitchScale = -0.15;
-        if (pitchScale > 0.15) pitchScale = 0.15;
-        query.pitchScale = pitchScale;
-        // 文の切れ目の無音をさらに短くして、連続読み上げの間延びを減らす
-        query.prePhonemeLength = 0.01;
-        query.postPhonemeLength = 0.03;
+        AudioQueryTuner.apply(query, speechRate, pitch, tuning);
         query.outputSamplingRate = SAMPLE_RATE;
         query.outputStereo = false;
         return query;

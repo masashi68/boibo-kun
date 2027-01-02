@@ -37,6 +37,12 @@
             android:windowSoftInputMode="stateHidden|adjustResize" />
 
         <activity
+            android:name=".VoiceTuneActivity"
+            android:exported="false"
+            android:label="声の調整"
+            android:theme="@style/AppTheme" />
+
+        <activity
             android:name=".SetupActivity"
             android:exported="false"
             android:label="使い方と最初の設定"

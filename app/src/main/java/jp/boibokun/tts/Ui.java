@@ -53,13 +53,19 @@ final class Ui {
     static LinearLayout page(Activity a, LinearLayout header) {
         LinearLayout root = column(a);
         root.addView(header);
+        LinearLayout body = scrollBody(a, root);
+        show(a, root);
+        return body;
+    }
+
+    /** 縦に流れる本文を root に足す。画面下に固定する欄は、この後に足す。 */
+    static LinearLayout scrollBody(Activity a, LinearLayout root) {
         LinearLayout body = column(a);
         body.setPadding(dp(a, 16), 0, dp(a, 16), dp(a, 24));
         ScrollView scroll = new ScrollView(a);
         scroll.addView(body, matchWrap());
         root.addView(scroll, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
-        show(a, root);
         return body;
     }
 

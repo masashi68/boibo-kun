@@ -162,7 +162,10 @@ public class BoiboTtsService extends TextToSpeechService {
             // current に入れる前に止められていたら、ここで気づく
             if (stopRequested) stream.cancel();
             SpeechStream job = stream;
-            synthExecutor.execute(() -> job.produce(maker(engine, speechRate, pitch)));
+            int lead = gapMs >= 0 && gapMs <= VoiceTuning.LEAD_AFTER_MS ? 0
+                    : VoicePrefs.tuning(this).leadBytes(speechRate);
+            synthExecutor.execute(
+                    () -> job.produce(maker(engine, speechRate, pitch), lead));
 
             int maxBuffer = Math.max(1024, callback.getMaxBufferSize());
             byte[] pcm;
@@ -174,7 +177,8 @@ public class BoiboTtsService extends TextToSpeechService {
                         stream.cancel();
                         break;
                     }
-                    if (firstAudioMs < 0) {
+                    // 「読み始めの間」の無音は、読み始めに数えない
+                    if (firstAudioMs < 0 && stream.firstRenderMs >= 0) {
                         firstAudioMs = System.currentTimeMillis() - requestStartMs;
                         // 長い依頼は終わるまで時間がかかるので、鳴った時点で残す
                         recordStart(requestStartMs, text.length(), sentences.size(),
@@ -207,12 +211,26 @@ public class BoiboTtsService extends TextToSpeechService {
         return Math.max(0, Math.min(800, (playEndNs - System.nanoTime()) / 1e6));
     }
 
+    /**
+     * 抑揚・音量・間などは読書アプリからは指定できないので、いつもこのアプリの
+     * 調整を使う。速さは相手の指定だけ、高さは両方を足す（AudioQueryTuner）。
+     * 声の選択と同じく、読んでいる途中で変えたら次の文から効く。
+     */
     private SpeechStream.Maker<VoicevoxEngine.Speech> maker(
             VoicevoxEngine engine, int speechRate, int pitch) {
         return new SpeechStream.Maker<>() {
+            private int silence;
+
             @Override
             public VoicevoxEngine.Speech prepare(String sentence) throws Exception {
-                return engine.prepare(sentence, speechRate, pitch);
+                VoiceTuning tuning = VoicePrefs.tuning(BoiboTtsService.this);
+                silence = tuning.gapBytes(sentence, speechRate);
+                return engine.prepare(sentence, speechRate, pitch, tuning);
+            }
+
+            @Override
+            public int silenceAfter(VoicevoxEngine.Speech speech) {
+                return silence;
             }
 
             @Override

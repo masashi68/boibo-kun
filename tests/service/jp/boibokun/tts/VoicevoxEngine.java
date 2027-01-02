@@ -7,12 +7,12 @@ public class VoicevoxEngine {
     private static final List<String> REGISTRY=
         Collections.synchronizedList(new ArrayList<>());
     static VoicevoxEngine get(Context c){return new VoicevoxEngine();}
-    byte[] synthesizePcm(String t,int r,int p) throws Exception{
+    byte[] synthesizePcm(String t,int r,int p,VoiceTuning v) throws Exception{
         if(synthSleepMs>0) Thread.sleep(synthSleepMs);
         int idx; synchronized(REGISTRY){ idx=REGISTRY.size(); REGISTRY.add(t); }
         return new byte[10000+idx*2]; }
-    byte[] synthesizePcmForEntry(String t,int r,int p,VoiceCatalog.Entry e)
-            throws Exception{ return synthesizePcm(t,r,p); }
+    byte[] synthesizePcmForEntry(String t,int r,int p,VoiceTuning v,VoiceCatalog.Entry e)
+            throws Exception{ return synthesizePcm(t,r,p,v); }
     public static String sentenceForPcmLength(int len){
         int idx=(len-10000)/2;
         synchronized(REGISTRY){

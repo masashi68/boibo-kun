@@ -64,21 +64,40 @@ final class SpeechPace {
      *
      * @param remaining 文の残り（フレーム）
      * @param leftMs    まだ鳴っていない手持ちの音（ミリ秒）。無音なら0
+     * @param start     文の最初の1区切りか
      */
-    synchronized int next(int remaining, double leftMs) {
+    synchronized int next(int remaining, double leftMs, boolean start) {
         fromSilence = leftMs <= 0;
         int n = Math.min(fit(leftMs - reserve), MAX);
-        if (n < MIN) n = fit(leftMs);
-        // 余裕は無いが、短く作れば間に合いそうなら間に合わせる
-        if (n < MIN && leftMs > (MIN + EXTRA) * cost) n = MIN;
+        if (start) {
+            // 前の文の音が少し残っているだけのときに短く始めると、この文の
+            // 途中で足りなくなる。途中で切れるより、文の前が空くほうを選ぶ
+            if (n >= MIN && lasts(remaining - n, after(n, leftMs))) {
+                return whole(n, remaining);
+            }
+            n = 0;
+        } else {
+            if (n < MIN) n = fit(leftMs);
+            // 余裕は無いが、短く作れば間に合いそうなら間に合わせる
+            if (n < MIN && leftMs > (MIN + EXTRA) * cost) n = MIN;
+        }
         if (n < MIN) {
-            // 読み始め。最後まで切れない見込みの立つ、一番短い長さを探す。
+            // 最後まで切れない見込みの立つ、一番短い長さを探す。
             // 作るのが再生より遅い端末では、文の全部に近づく
             n = MIN;
-            while (n < remaining && !lasts(remaining - n, n * FRAME_MS)) n += 2;
+            while (n < remaining && !lasts(remaining - n, after(n, leftMs))) n += 2;
         }
-        // 端数だけを別に作る無駄を省く
+        return whole(n, remaining);
+    }
+
+    /** 端数だけを別に作る無駄を省く。 */
+    private static int whole(int n, int remaining) {
         return remaining - n < 8 ? remaining : n;
+    }
+
+    /** 手持ちが leftMs のときに長さ n を作り終えた時点の、手持ちの音。 */
+    private double after(int n, double leftMs) {
+        return Math.max(0, leftMs - (n + EXTRA) * cost * SAFETY) + n * FRAME_MS;
     }
 
     /** 手持ちの音が鳴り終わるまでに作れる長さ。 */

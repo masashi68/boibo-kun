@@ -13,6 +13,7 @@ final class VoicevoxEngine {
     static volatile String failOn;
     static final List<String> SENTENCES = Collections.synchronizedList(new ArrayList<>());
     static final List<String> REQUESTS = Collections.synchronizedList(new ArrayList<>());
+    static final List<String> TUNINGS = Collections.synchronizedList(new ArrayList<>());
     static final List<Integer> SIZES = Collections.synchronizedList(new ArrayList<>());
 
     static final class Speech {
@@ -23,7 +24,8 @@ final class VoicevoxEngine {
     static boolean isInitialized() { return true; }
     static VoicevoxEngine get(Context c) { return new VoicevoxEngine(); }
 
-    Speech prepare(String text, int rate, int pitch) throws Exception {
+    Speech prepare(String text, int rate, int pitch, VoiceTuning v) throws Exception {
+        TUNINGS.add(v.summary());
         if (text.equals(failOn)) throw new Exception("failed: " + text);
         REQUESTS.add(text + "|" + rate + "|" + pitch);
         synchronized (SENTENCES) {
@@ -41,7 +43,7 @@ final class VoicevoxEngine {
         byte[] b = new byte[(to - from) * FRAME_BYTES];
         for (int f = from; f < to; f++) {
             int at = (f - from) * FRAME_BYTES;
-            b[at] = (byte) s.id; b[at + 1] = (byte) (s.id >> 8);
+            b[at] = (byte) s.id; b[at + 1] = (byte) (s.id >> 8); b[at + 4] = 1;
             b[at + 2] = (byte) f; b[at + 3] = (byte) (f >> 8);
         }
         return b;

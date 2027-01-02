@@ -17,7 +17,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 
 /**
- * テキストを選択中の声・設定速度（VoicePrefs、既定100%）で読み上げる
+ * テキストを選択中の声・設定速度・声の調整（VoicePrefs）で読み上げる
  * 共通再生器。文分割し、再生中に次文を先読み合成する。
  * ReadTextActivity（PROCESS_TEXT/共有）とユーザー補助サービス
  * （常駐選択読み上げ・Muse自動読み上げ）の両方から使う。
@@ -83,6 +83,8 @@ class TextPlayer {
     private Session current;
     /** 最後に開始したセッションの id（lock で保護）。旧 onDone の抑制判定用。 */
     private long latestSessionId = 0;
+    /** 最後に再生を終えた時刻。続けて読んでいる間は「読み始めの間」を入れない。 */
+    private volatile long lastEndedAtMs = 0;
     private final ExecutorService synthExecutor = Executors.newSingleThreadExecutor(r -> {
         Thread t = new Thread(r, "boibokun-player-synth");
         t.setDaemon(true);
@@ -99,25 +101,31 @@ class TextPlayer {
     // する。今の再生の文を常に優先し、全文を合成に出し終えてから
     // 先読みを合成に出す（flushPrefetch）。
     private String prefetchSentence;
+    private int prefetchRate;
+    private VoiceTuning prefetchTuning;
     private String prefetchKey;
     private Future<byte[]> prefetchFuture;
 
     /**
-     * 次に読む項目の最初の文を先読み合成する。同じ文・同じ声・同じ
-     * 速度の先読みが既にあれば何もしない。別の先読みがあれば捨てる。
+     * 次に読む項目の最初の文を先読み合成する。同じ文・声・速度・調整の
+     * 先読みが既にあれば何もしない。別の先読みがあれば捨てる。
      * 実際に合成に出すのは、今の再生の全文を出し終えてから。
      */
     void prefetch(String text) {
         if (text == null) return;
         List<String> sentences = playUnits(text);
         if (sentences.isEmpty()) return;
-        String key = voiceKey(sentences.get(0), VoicePrefs.speedPercent(context));
+        int rate = VoicePrefs.speedPercent(context);
+        VoiceTuning tuning = VoicePrefs.tuning(context);
+        String key = voiceKey(sentences.get(0), rate, tuning);
         synchronized (lock) {
             if (key.equals(prefetchKey)) return;
             if (prefetchFuture != null) prefetchFuture.cancel(false);
             prefetchFuture = null;
             prefetchKey = key;
             prefetchSentence = sentences.get(0);
+            prefetchRate = rate;
+            prefetchTuning = tuning;
         }
         flushPrefetch();
     }
@@ -144,9 +152,9 @@ class TextPlayer {
         return units;
     }
 
-    private String voiceKey(String sentence, int speechRate) {
+    private String voiceKey(String sentence, int speechRate, VoiceTuning tuning) {
         return speechRate + "|" + VoicePrefs.selectedEntry(context).styleId
-                + "|" + sentence;
+                + "|" + tuning.key() + "|" + sentence;
     }
 
     /** 今の再生の全文を合成に出し終えていたら、先読みを合成に出す。 */
@@ -155,11 +163,12 @@ class TextPlayer {
             if (prefetchKey == null || prefetchFuture != null) return;
             if (current != null && !current.allSubmitted) return;
             final String sentence = prefetchSentence;
-            final int rate = VoicePrefs.speedPercent(context);
+            final int rate = prefetchRate;
+            final VoiceTuning tuning = prefetchTuning;
             try {
                 prefetchFuture = synthExecutor.submit(() ->
                         VoicevoxEngine.get(context)
-                                .synthesizePcm(sentence, rate, PITCH));
+                                .synthesizePcm(sentence, rate, PITCH, tuning));
             } catch (java.util.concurrent.RejectedExecutionException ignored) {
                 // shutdown 後。先読みは捨て、通常合成に任せる
                 prefetchKey = null;
@@ -175,12 +184,12 @@ class TextPlayer {
      * 捨ててしまう競合がある。声指定（試聴）の再生では先読みに触らない。
      */
     private Future<byte[]> takePrefetch(String sentence, int speechRate,
-                                        VoiceCatalog.Entry entry) {
+                                        VoiceTuning tuning, VoiceCatalog.Entry entry) {
         if (entry != null) return null;
         synchronized (lock) {
             Future<byte[]> f = prefetchFuture;
             boolean hit = f != null
-                    && voiceKey(sentence, speechRate).equals(prefetchKey);
+                    && voiceKey(sentence, speechRate, tuning).equals(prefetchKey);
             if (f != null && !hit) f.cancel(false);
             prefetchFuture = null;
             prefetchKey = null;
@@ -221,11 +230,13 @@ class TextPlayer {
             effective.onDone(null);
             return;
         }
-        // 再生開始時点の設定速度を固定する（再生中の変更は次回から）
+        // 再生開始時点の設定速度と調整を固定する（再生中の変更は次回から）
         int speechRate = VoicePrefs.speedPercent(context);
+        VoiceTuning tuning = VoicePrefs.tuning(context);
         // 先読みはここで同期的に取り出す（次項目用の先読みを
         // 再生スレッドが誤って捨てる競合を防ぐ）
-        Future<byte[]> ready = takePrefetch(sentences.get(0), speechRate, entry);
+        Future<byte[]> ready = takePrefetch(
+                sentences.get(0), speechRate, tuning, entry);
         Session session;
         synchronized (lock) {
             session = new Session(++latestSessionId, effective);
@@ -239,7 +250,7 @@ class TextPlayer {
                 stopSession(old);
             }
         }
-        new Thread(() -> playAll(session, sentences, speechRate, entry, ready),
+        new Thread(() -> playAll(session, sentences, speechRate, tuning, entry, ready),
                 "boibokun-player").start();
     }
 
@@ -284,7 +295,8 @@ class TextPlayer {
     }
 
     private void playAll(Session session, List<String> sentences, int speechRate,
-                         VoiceCatalog.Entry entry, Future<byte[]> ready) {
+                         VoiceTuning tuning, VoiceCatalog.Entry entry,
+                         Future<byte[]> ready) {
         Exception error = null;
         long playStartedAtMs = System.currentTimeMillis();
         try {
@@ -292,7 +304,7 @@ class TextPlayer {
             // 最初の文は先読み済みならそれを使い、無ければ合成を先に
             // 投げてAudioTrack生成と並行させる
             Future<byte[]> next = ready != null ? ready
-                    : submitSynth(engine, sentences.get(0), speechRate, entry);
+                    : submitSynth(engine, sentences.get(0), speechRate, tuning, entry);
             int minBuf = AudioTrack.getMinBufferSize(
                     VoicevoxEngine.SAMPLE_RATE,
                     AudioFormat.CHANNEL_OUT_MONO,
@@ -341,11 +353,12 @@ class TextPlayer {
                 } catch (java.util.concurrent.ExecutionException e) {
                     if (i != 0 || ready == null) throw e;
                     // 先読みが失敗していたら、その文だけ作り直す
-                    pcm = submitSynth(engine, sentences.get(0), speechRate, entry)
+                    pcm = submitSynth(engine, sentences.get(0), speechRate, tuning, entry)
                             .get(30, java.util.concurrent.TimeUnit.SECONDS);
                 }
                 if (i + 1 < sentences.size() && !session.stopRequested) {
-                    next = submitSynth(engine, sentences.get(i + 1), speechRate, entry);
+                    next = submitSynth(engine, sentences.get(i + 1),
+                            speechRate, tuning, entry);
                 }
                 if (i + 2 >= sentences.size()) {
                     // 今の再生の全文を合成に出し終えた。次項目の先読みを
@@ -364,6 +377,10 @@ class TextPlayer {
                     started = true;
                     session.listener.onPlaybackStarted(Math.max(0,
                             System.currentTimeMillis() - playStartedAtMs));
+                    if (playStartedAtMs - lastEndedAtMs > VoiceTuning.LEAD_AFTER_MS) {
+                        writtenFrames += writeSilence(session, track,
+                                tuning.leadBytes(speechRate));
+                    }
                 }
                 int offset = 0;
                 while (offset < pcm.length && !session.stopRequested) {
@@ -375,18 +392,12 @@ class TextPlayer {
                     offset += written;
                     writtenFrames += written / 2;
                 }
-                if (i + 1 < sentences.size() && sentences.get(i).endsWith("、")) {
-                    // 読点で分けた所に、丸ごと合成したときに近い間を入れる
-                    byte[] pause = new byte[VoicevoxEngine.SAMPLE_RATE * 2
-                            * 15 / Math.max(50, speechRate) / 2 * 2];
-                    int p = 0;
-                    while (p < pause.length && !session.stopRequested) {
-                        int w = track.write(pause, p, pause.length - p);
-                        if (w <= 0) break;
-                        p += w;
-                        writtenFrames += w / 2;
-                    }
-                }
+                // 読点で分けた所には、丸ごと合成したときに近い間を入れる。
+                // 文の終わりには、調整で長くした分だけ足す（標準なら0）
+                writtenFrames += writeSilence(session, track,
+                        i + 1 < sentences.size() && sentences.get(i).endsWith("、")
+                                ? tuning.commaBytes(speechRate)
+                                : tuning.gapBytes(sentences.get(i), speechRate));
             }
             if (started && !session.stopRequested) {
                 // 書き込んだ音声が鳴り終わるまで待つ（想定時間+10秒で打ち切り、
@@ -430,6 +441,7 @@ class TextPlayer {
             }
             releaseTrack(session);
             abandonFocus(session);
+            lastEndedAtMs = System.currentTimeMillis();
             boolean notify;
             synchronized (lock) {
                 if (current == session) {
@@ -537,10 +549,22 @@ class TextPlayer {
     }
 
     private Future<byte[]> submitSynth(VoicevoxEngine engine, String sentence, int speechRate,
-                                       VoiceCatalog.Entry entry) {
+                                       VoiceTuning tuning, VoiceCatalog.Entry entry) {
         return synthExecutor.submit(() -> entry == null
-                ? engine.synthesizePcm(sentence, speechRate, PITCH)
-                : engine.synthesizePcmForEntry(sentence, speechRate, PITCH, entry));
+                ? engine.synthesizePcm(sentence, speechRate, PITCH, tuning)
+                : engine.synthesizePcmForEntry(sentence, speechRate, PITCH, tuning, entry));
+    }
+
+    /** 無音を書き込む。停止されたら途中でやめる。戻り値は書けたフレーム数。 */
+    private static long writeSilence(Session session, AudioTrack track, int bytes) {
+        byte[] silence = new byte[bytes];
+        int done = 0;
+        while (done < bytes && !session.stopRequested) {
+            int w = track.write(silence, done, bytes - done);
+            if (w <= 0) break;
+            done += w;
+        }
+        return done / 2;
     }
 
     /** セッション自分の track だけを解放する。 */

@@ -3,14 +3,10 @@ package jp.boibokun.tts;
 import android.app.Activity;
 import android.content.Intent;
 import android.content.SharedPreferences;
-import android.os.Build;
 import android.os.Bundle;
-import android.view.Gravity;
 import android.view.View;
-import android.view.ViewGroup;
 import android.widget.Button;
 import android.widget.LinearLayout;
-import android.widget.SeekBar;
 import android.widget.Switch;
 import android.widget.TextView;
 import android.widget.Toast;
@@ -38,8 +34,8 @@ public class MainActivity extends BaseActivity {
     private Switch museSwitch;
     private Switch lineSwitch;
     private Button voiceRow;
-    private TextView speedLabel;
-    private SeekBar speedBar;
+    private StepSlider speed;
+    private Button tuneRow;
     private TextView credit;
     private TestSpeaker speaker;
     private HomeState state;
@@ -56,7 +52,7 @@ public class MainActivity extends BaseActivity {
         addFooter(body);
         updateState();
         updateVoice();
-        updateSpeed();
+        updateTuning();
     }
 
     // ---- いま読むか ----
@@ -172,64 +168,18 @@ public class MainActivity extends BaseActivity {
         voiceRow = Ui.link(card, "", () -> openPage(VoiceSelectActivity.class));
         Ui.divider(card);
 
-        LinearLayout row = new LinearLayout(this);
-        row.setOrientation(LinearLayout.HORIZONTAL);
-        row.setGravity(Gravity.CENTER_VERTICAL);
-        row.setPadding(Ui.dp(this, 16), Ui.dp(this, 8), Ui.dp(this, 12), 0);
-        speedLabel = new TextView(this);
-        speedLabel.setTextSize(16);
-        speedLabel.setTextColor(getColor(R.color.ink));
-        row.addView(speedLabel, new LinearLayout.LayoutParams(
-                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        row.addView(stepButton("−", SPEED_STEP + "%遅くする", -1));
-        row.addView(stepButton("＋", SPEED_STEP + "%速くする", 1));
-        card.addView(row, Ui.matchWrap());
-
-        speedBar = new SeekBar(this);
-        speedBar.setMax(VoicePrefs.SPEED_MAX - VoicePrefs.SPEED_MIN);
-        speedBar.setKeyProgressIncrement(SPEED_STEP);
-        speedBar.setContentDescription("読み上げの速さ");
-        // つまみの上下に余白を足し、指で触れる高さを48dpにする
-        speedBar.setPadding(speedBar.getPaddingLeft(), Ui.dp(this, 15),
-                speedBar.getPaddingRight(), Ui.dp(this, 15));
-        speedBar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
-            @Override
-            public void onProgressChanged(SeekBar bar, int progress, boolean fromUser) {
-                if (fromUser) {
-                    VoicePrefs.setSpeedPercent(MainActivity.this,
-                            progress + VoicePrefs.SPEED_MIN);
-                    updateSpeed();
-                }
-            }
-            @Override public void onStartTrackingTouch(SeekBar bar) { }
-            @Override public void onStopTrackingTouch(SeekBar bar) { }
-        });
-        card.addView(speedBar, Ui.matchWrap());
+        speed = new StepSlider(card, "速さ", "読み上げの速さ",
+                SPEED_STEP + "%遅くする", SPEED_STEP + "%速くする",
+                VoicePrefs.SPEED_MIN, VoicePrefs.SPEED_MAX, SPEED_STEP,
+                () -> VoicePrefs.speedPercent(this),
+                value -> VoicePrefs.setSpeedPercent(this, value),
+                value -> value + "%");
         Button listen = Ui.secondary(card, "", () -> speaker.toggle(
                 TestSpeaker.shortText(this)));
         speaker = new TestSpeaker(this, listen, "この声と速さで聞いてみる");
         Ui.note(card, "読書アプリの速さは、そのアプリで決めます。");
-    }
-
-    private Button stepButton(String text, String description, int direction) {
-        Button b = Ui.button(this, text, R.color.soft, R.color.accent);
-        b.setContentDescription(description);
-        b.setPadding(0, 0, 0, 0);
-        b.setTextSize(20);
-        b.setOnClickListener(v -> {
-            // 5%刻みの値にそろえながら動かす
-            int now = VoicePrefs.speedPercent(this);
-            int next = direction > 0 ? now / SPEED_STEP * SPEED_STEP + SPEED_STEP
-                    : (now - 1) / SPEED_STEP * SPEED_STEP;
-            VoicePrefs.setSpeedPercent(this, next);
-            updateSpeed();
-            b.announceForAccessibility(speedLabel.getText());
-        });
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                Ui.dp(this, 56), ViewGroup.LayoutParams.WRAP_CONTENT);
-        lp.setMarginStart(Ui.dp(this, 8));
-        b.setLayoutParams(lp);
-        return b;
+        Ui.divider(card);
+        tuneRow = Ui.link(card, "", () -> openPage(VoiceTuneActivity.class));
     }
 
     /** 選択中の声を表示する（声の選択画面から戻ったとき onResume で更新）。 */
@@ -242,14 +192,11 @@ public class MainActivity extends BaseActivity {
                 + "VOICEVOX公式とは無関係です。\nバージョン " + Ui.versionName(this));
     }
 
-    private void updateSpeed() {
-        int speed = VoicePrefs.speedPercent(this);
-        speedLabel.setText("速さ: " + speed + "%");
-        if (speedBar.getProgress() != speed - VoicePrefs.SPEED_MIN) {
-            speedBar.setProgress(speed - VoicePrefs.SPEED_MIN);
-        }
-        // 何もしないと、目盛りの中の割合（100%の速さが20%）で読まれてしまう
-        if (Build.VERSION.SDK_INT >= 30) speedBar.setStateDescription(speed + "%");
+    private void updateTuning() {
+        String changed = VoicePrefs.tuning(this).summary();
+        tuneRow.setText(Ui.twoLines(this,
+                changed.isEmpty() ? "声の調整: 標準" : "声の調整: 変更あり",
+                changed.isEmpty() ? "抑揚・高さ・音量・間などを変えられます" : changed));
     }
 
     // ---- ほかの画面・クレジット ----
@@ -286,7 +233,8 @@ public class MainActivity extends BaseActivity {
         StatusWidgetProvider.refresh(this);
         updateState();
         updateVoice();
-        updateSpeed();
+        speed.refresh();
+        updateTuning();
     }
 
     @Override

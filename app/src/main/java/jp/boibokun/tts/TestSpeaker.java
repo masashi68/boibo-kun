@@ -114,6 +114,10 @@ final class TestSpeaker {
         tts = null;
     }
 
+    /** 声の調整を確かめる文。「、」・疑問文・文の切れ目が1つずつ入っている。 */
+    static final String TUNE_TEXT = "ねえ、ぼくの声は聞こえているのだ？"
+            + "抑揚や高さは、このくらいなのだ。次の文との間も、確かめてほしいのだ。";
+
     /** 声と速さを確かめる短い文。 */
     static String shortText(Activity a) {
         VoiceCatalog.Entry e = VoicePrefs.selectedEntry(a);

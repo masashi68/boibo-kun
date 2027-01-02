@@ -8,6 +8,7 @@ SelectionReadService 本体を Android スタブ＋仮想時計
 （tests/service/）で動かし、キュー・ウォッチドッグ・LINE判定の
 実経路を通すシナリオテストを実行する。TTSエンジン（tests/tts/）は、
 Androidが音を受け取って鳴らす動きの代わりを置いて実コードを動かす。
+声の調整（tests/tuning/）は、合成へ渡す値・間・保存を調べる。
 画面（tests/ui/）は、状態の言葉とキャラ検索のほか、画面の登録漏れと
 版の番号の食い違いを調べる。
 使い方: python3 tests/run-tests.py
@@ -342,6 +343,9 @@ public class AudioTrack {
     public static final int MODE_STREAM = 1;
     public static final List<String> SPOKEN =
             Collections.synchronizedList(new ArrayList<>());
+    // 鳴らした順の記録。文はそのまま、無音は「無音 バイト数」
+    public static final List<String> EVENTS =
+            Collections.synchronizedList(new ArrayList<>());
     public static int getMinBufferSize(int r, int c, int e) { return 4096; }
     public static class Builder {
         public Builder setAudioAttributes(AudioAttributes a) { return this; }
@@ -376,6 +380,7 @@ public class AudioTrack {
     public int write(byte[] b, int off, int len) {
         String s = jp.boibokun.tts.VoicevoxEngine.sentenceForPcmLength(len);
         if (s != null) SPOKEN.add(s);
+        EVENTS.add(s != null ? s : "無音 " + len);
         wrote(len);
         return len;
     }
@@ -397,6 +402,8 @@ import java.util.*;
 class VoiceCatalog { static class Entry { int styleId = 3; } }
 class VoicePrefs {
     static int speedPercent(Context c) { return 100; }
+    static volatile VoiceTuning tuning = VoiceTuning.STANDARD;
+    static VoiceTuning tuning(Context c) { return tuning; }
     static VoiceCatalog.Entry selectedEntry(Context c) {
         return new VoiceCatalog.Entry();
     }
@@ -427,17 +434,19 @@ public class VoicevoxEngine {
     static final Set<String> FAIL_ONCE =
             Collections.synchronizedSet(new HashSet<>());
     static VoicevoxEngine get(Context c) { return new VoicevoxEngine(); }
-    byte[] synthesizePcm(String t, int r, int p) throws Exception {
+    byte[] synthesizePcm(String t, int r, int p, VoiceTuning v) throws Exception {
         SYNTH_ORDER.add(t);
         if (synthSleepMs > 0) Thread.sleep(synthSleepMs);
         if (FAIL_ONCE.remove(t)) throw new Exception("synth failed once");
         int idx;
-        synchronized (REGISTRY) { idx = REGISTRY.size(); REGISTRY.add(t); }
+        // 標準でない調整で作った音は、文の頭に調整の値を付けて見分ける
+        String made = v.isStandard() ? t : "[" + v.summary() + "]" + t;
+        synchronized (REGISTRY) { idx = REGISTRY.size(); REGISTRY.add(made); }
         return new byte[10000 + idx * 2];
     }
     byte[] synthesizePcmForEntry(String t, int r, int p,
-            VoiceCatalog.Entry e) throws Exception {
-        return synthesizePcm(t, r, p);
+            VoiceTuning v, VoiceCatalog.Entry e) throws Exception {
+        return synthesizePcm(t, r, p, v);
     }
     public static String sentenceForPcmLength(int len) {
         int idx = (len - 10000) / 2;
@@ -601,6 +610,83 @@ public class PlayerTest {
                         && android.media.AudioTrack.SPOKEN.contains("失敗する先読みの文なのだ。"),
                 "prefetch-fail rebuilt and read");
 
+        // 先読みした後で声の調整を変えたら、古い音を使わず作り直す
+        android.media.AudioTrack.SPOKEN.clear();
+        CountDownLatch latch10 = new CountDownLatch(1);
+        TextPlayer p7 = new TextPlayer(ctx, e -> latch10.countDown());
+        p7.start("今の文その三なのだ。");
+        p7.prefetch("調整の前に先読みした文なのだ。");
+        check(latch10.await(15, TimeUnit.SECONDS), "tuning-change current done");
+        Thread.sleep(250);
+        VoicePrefs.tuning = VoiceTuning.STANDARD.with(VoiceTuning.Item.INTONATION, 150);
+        CountDownLatch latch11 = new CountDownLatch(1);
+        p7.start("調整の前に先読みした文なのだ。", null, e -> latch11.countDown());
+        check(latch11.await(15, TimeUnit.SECONDS)
+                        && android.media.AudioTrack.SPOKEN.contains(
+                                "[抑揚 150%]調整の前に先読みした文なのだ。")
+                        && !android.media.AudioTrack.SPOKEN.contains(
+                                "調整の前に先読みした文なのだ。"),
+                "tuning-change uses the new tuning: "
+                        + android.media.AudioTrack.SPOKEN);
+        // 調整を変えていなければ、先読みした音をそのまま使う
+        VoicevoxEngine.SYNTH_ORDER.clear();
+        p7.prefetch("調整の後に先読みした文なのだ。");
+        Thread.sleep(250);
+        CountDownLatch latch12 = new CountDownLatch(1);
+        p7.start("調整の後に先読みした文なのだ。", null, e -> latch12.countDown());
+        check(latch12.await(15, TimeUnit.SECONDS)
+                        && VoicevoxEngine.SYNTH_ORDER.size() == 1,
+                "tuning-same reuses prefetch: " + VoicevoxEngine.SYNTH_ORDER);
+        // 読んでいる途中で変えても、その読み上げの中では声を変えない
+        VoicePrefs.tuning = VoiceTuning.STANDARD;
+        android.media.AudioTrack.SPOKEN.clear();
+        CountDownLatch latch13 = new CountDownLatch(1);
+        p7.start("途中で変える文その一。途中で変える文その二。途中で変える文その三。",
+                null, e -> latch13.countDown());
+        Thread.sleep(50);
+        VoicePrefs.tuning = VoiceTuning.STANDARD.withUpspeak(false);
+        check(latch13.await(15, TimeUnit.SECONDS)
+                        && android.media.AudioTrack.SPOKEN.equals(java.util.Arrays.asList(
+                                "途中で変える文その一。", "途中で変える文その二。",
+                                "途中で変える文その三。")),
+                "tuning is fixed during one reading: "
+                        + android.media.AudioTrack.SPOKEN);
+
+        // 間: 標準では、読点で分けた所だけに前と同じ長さの間が入る
+        VoicevoxEngine.synthSleepMs = 0;
+        String[] parts = {"診断の先頭を見て、", "短い返事と長めの返事をもらって、",
+                "画像を送る。", "次の文なのだ。"};
+        String whole = String.join("", parts);
+        VoicePrefs.tuning = VoiceTuning.STANDARD;
+        check(events(ctx, null, whole).equals(java.util.Arrays.asList(
+                        parts[0], "無音 7200", parts[1], "無音 7200",
+                        parts[2], parts[3])),
+                "silence standard: " + android.media.AudioTrack.EVENTS);
+        // 長くすると、文の後・読点・読み始めに入る。続けて読むときは
+        // 読み始めの間を入れない
+        VoicePrefs.tuning = VoiceTuning.STANDARD
+                .with(VoiceTuning.Item.GAP, 103).with(VoiceTuning.Item.PAUSE, 200)
+                .with(VoiceTuning.Item.LEAD, 51).withUpspeak(false);
+        String tag = "[" + VoicePrefs.tuning.summary() + "]";
+        java.util.List<String> spoken = java.util.Arrays.asList(
+                tag + parts[0], "無音 14400", tag + parts[1], "無音 14400",
+                tag + parts[2], "無音 48000", tag + parts[3], "無音 48000");
+        java.util.List<String> first = new java.util.ArrayList<>(spoken);
+        first.add(0, "無音 24000");
+        TextPlayer p8 = new TextPlayer(ctx, e -> {});
+        check(events(ctx, p8, whole).equals(first),
+                "silence tuned: " + android.media.AudioTrack.EVENTS);
+        check(events(ctx, p8, whole).equals(spoken),
+                "silence tuned, reading on: " + android.media.AudioTrack.EVENTS);
+        // 書きかけの返事を読点まで読んだ所（次の項目へ続く）には、文と文の間は
+        // 入れず、「、」の間を長くした分だけ足す
+        check(events(ctx, p8, "これは長い返信の最初の部分で、").equals(
+                        java.util.Arrays.asList(
+                                tag + "これは長い返信の最初の部分で、", "無音 7200")),
+                "no sentence gap when the reply continues: "
+                        + android.media.AudioTrack.EVENTS);
+        VoicePrefs.tuning = VoiceTuning.STANDARD;
+
         // shutdown後の先読みで例外にならない
         TextPlayer p6 = new TextPlayer(ctx, e -> {});
         p6.shutdown();
@@ -608,6 +694,17 @@ public class PlayerTest {
         check(true, "prefetch after shutdown does not throw");
         VoicevoxEngine.synthSleepMs = 0;
         System.out.println("ALL PASS (player)");
+    }
+
+    /** 1回読んで、鳴らした文と無音を順に返す。 */
+    static java.util.List<String> events(Context ctx, TextPlayer player, String text)
+            throws Exception {
+        android.media.AudioTrack.EVENTS.clear();
+        CountDownLatch done = new CountDownLatch(1);
+        (player != null ? player : new TextPlayer(ctx, e -> {}))
+                .start(text, null, e -> done.countDown());
+        check(done.await(15, TimeUnit.SECONDS), "events done");
+        return new java.util.ArrayList<>(android.media.AudioTrack.EVENTS);
     }
 }
 """,
@@ -646,6 +743,8 @@ with tempfile.TemporaryDirectory() as d:
         open(path, "w").write(content)
     tp = os.path.join(pd, "jp/boibokun/tts/TextPlayer.java")
     open(tp, "w").write(PLAYER)
+    shutil.copy(os.path.join(ROOT, JAVA_DIR, "VoiceTuning.java"),
+                os.path.dirname(tp))
     sources = []
     for root, _, files in os.walk(pd):
         for f in files:
@@ -657,7 +756,8 @@ with tempfile.TemporaryDirectory() as d:
     # ---- SelectionReadService 本体の実動テスト（スタブ＋仮想時計） ----
     sd = os.path.join(d, "service")
     shutil.copytree(os.path.join(ROOT, "tests", "service"), sd)
-    for name in ["SelectionReadService.java", "TextPlayer.java"]:
+    for name in ["SelectionReadService.java", "TextPlayer.java",
+                 "VoiceTuning.java"]:
         shutil.copy(os.path.join(
             ROOT, "app/src/main/java/jp/boibokun/tts", name),
             os.path.join(sd, "jp/boibokun/tts", name))
@@ -672,13 +772,26 @@ with tempfile.TemporaryDirectory() as d:
     # ---- TTSエンジン（小説アプリなどからの読み上げ）の実動テスト ----
     td = os.path.join(d, "tts")
     shutil.copytree(os.path.join(ROOT, "tests", "tts"), td)
-    for name in ["BoiboTtsService.java", "SpeechStream.java", "SpeechPace.java"]:
+    for name in ["BoiboTtsService.java", "SpeechStream.java", "SpeechPace.java",
+                 "VoiceTuning.java"]:
         shutil.copy(os.path.join(ROOT, JAVA_DIR, name),
                     os.path.join(td, "jp/boibokun/tts", name))
     sources = [os.path.relpath(p, td) for p in
                glob.glob(os.path.join(td, "**", "*.java"), recursive=True)]
     subprocess.run([JAVAC, "-encoding", "UTF-8"] + sources, cwd=td, check=True)
     subprocess.run([JAVA, "jp.boibokun.tts.TtsTest"], cwd=td, check=True)
+
+    # ---- 声の調整（合成へ渡す値・間・保存） ----
+    vd = os.path.join(d, "tuning")
+    shutil.copytree(os.path.join(ROOT, "tests", "tuning"), vd)
+    for name in ["VoiceTuning.java", "AudioQueryTuner.java", "VoicePrefs.java",
+                 "VoiceCatalog.java"]:
+        shutil.copy(os.path.join(ROOT, JAVA_DIR, name),
+                    os.path.join(vd, "jp/boibokun/tts", name))
+    sources = [os.path.relpath(p, vd) for p in
+               glob.glob(os.path.join(vd, "**", "*.java"), recursive=True)]
+    subprocess.run([JAVAC, "-encoding", "UTF-8"] + sources, cwd=vd, check=True)
+    subprocess.run([JAVA, "jp.boibokun.tts.TuningTest"], cwd=vd, check=True)
 
     # ---- 画面の言葉とキャラ検索 ----
     ud = os.path.join(d, "ui")

@@ -3493,7 +3493,8 @@ public class SelectionReadService extends AccessibilityService {
         // これを超えて再生中フラグが張り付いたらウォッチドッグが解除する。
         int speed = Math.max(50, VoicePrefs.speedPercent(this));
         autoPlayingTimeoutMs = Math.max(AUTO_PLAY_MIN_TIMEOUT_MS,
-                text.length() * 300L * 100L / speed + AUTO_PLAY_GRACE_MS);
+                text.length() * 300L * 100L / speed + AUTO_PLAY_GRACE_MS)
+                + VoicePrefs.tuning(this).extraMs(text, speed);
         autoPlayingSinceMs = nowMs();
         autoStopRequestedAtMs = 0;
         selectedText = text;

@@ -28,6 +28,24 @@ public class TtsTest {
         return out.toString();
     }
 
+    /** 音の間に入った無音の長さ（バイト数）を、入った順に並べる。 */
+    static List<Integer> silences(Player p) {
+        byte[] pcm = p.received.toByteArray();
+        List<Integer> out = new ArrayList<>();
+        int at = 0;
+        while (at < pcm.length) {
+            if (at + 4 < pcm.length && pcm[at + 4] == 1) {
+                at += VoicevoxEngine.FRAME_BYTES;
+                continue;
+            }
+            int from = at;
+            // 次の音の印（5バイト目の1）まで2バイトずつ進む
+            while (at < pcm.length && !(at + 4 < pcm.length && pcm[at + 4] == 1)) at += 2;
+            out.add(at - from);
+        }
+        return out;
+    }
+
     static final BoiboTtsService SERVICE = new BoiboTtsService();
 
     static Player speak(String text) {
@@ -151,6 +169,35 @@ public class TtsTest {
         check(made * SpeechPace.FRAME_MS < 12000, "先に作るのは数秒分まで: "
                 + (int) (made * SpeechPace.FRAME_MS / 1000) + "秒分");
 
+        // 短い文のすぐ後に長い文が来ても、長い文の途中では途切れない
+        VoicevoxEngine.cost = 7;
+        for (int i = 0; i < 4; i++) speak("速さを測る文なのだ。").await();
+        for (String head : new String[]{"はい。", "なるほどね。", "そうだったのか。"}) {
+            Player d = speak(head + "彼女がゆっくりと振り返ると、そこには見知らぬ背の高い男が"
+                    + "一人で静かに立っていたのである。");
+            d.await();
+            check(log().split("\n")[0].contains("途切れ0 "),
+                    "「" + head + "」の後の長い文が途切れない: " + log().split("\n")[0]);
+        }
+
+        // 声の調整: 抑揚などは読書アプリの依頼にも効き、間は標準より長い分だけ足す
+        VoicevoxEngine.cost = 1;
+        VoicevoxEngine.TUNINGS.clear();
+        check(silences(speak("最初の文。次の文？")).equals(List.of()), "標準では無音を足さない");
+        VoicePrefs.tuning = VoiceTuning.STANDARD.with(VoiceTuning.Item.INTONATION, 130)
+                .with(VoiceTuning.Item.GAP, 53).with(VoiceTuning.Item.LEAD, 31);
+        Thread.sleep(VoiceTuning.LEAD_AFTER_MS + 100);
+        Player tuned = speak("最初の文。次の文？");
+        tuned.await();
+        check(silences(tuned).equals(List.of(14400, 24000, 24000)),
+                "読み始めの間と、文ごとの間: " + silences(tuned));
+        check(VoicevoxEngine.TUNINGS.subList(2, 4).equals(List.of(
+                        VoicePrefs.tuning.summary(), VoicePrefs.tuning.summary()))
+                && VoicevoxEngine.TUNINGS.get(0).isEmpty(), "調整を合成に渡す");
+        check(silences(speak("続けて読む文。")).equals(List.of(24000)),
+                "続けて読むときは、読み始めの間を入れない");
+        VoicePrefs.tuning = VoiceTuning.STANDARD;
+
         SERVICE.onDestroy();
         System.out.println("ALL PASS (tts)");
     }
@@ -167,7 +214,7 @@ public class TtsTest {
                 int total = 20 + r.nextInt(1400), made = 0;
                 double now = 0, end = 0, start = -1;
                 while (made < total) {
-                    int n = pace.next(total - made, Math.max(0, end - now));
+                    int n = pace.next(total - made, Math.max(0, end - now), made == 0);
                     check2(n > 0 && n <= total - made, "長さの範囲 " + n);
                     double ms = (n + SpeechPace.EXTRA) * cost * (0.9 + 0.3 * r.nextDouble());
                     now += ms;
@@ -186,22 +233,50 @@ public class TtsTest {
         check(mid == 0, "速さの違う端末" + runs + "通りで、文の途中で途切れない: " + mid);
         check(worstStart < 600, "1フレーム5msの端末では0.6秒以内に最初の音: " + (int) worstStart + "ms");
 
+        // 短い文のすぐ後の長い文（会話と地の文など）でも、文の途中では途切れない。
+        // 前の文の音が足りなければ、文の前が空く
+        mid = 0;
+        runs = 0;
+        for (double cost : new double[]{3, 5, 6.5, 7.5, 9}) {
+            for (int i = 0; i < 200; i++) {
+                SpeechPace pace = new SpeechPace(cost);
+                double now = 0, end = 0;
+                for (int j = 0; j < 12; j++) {
+                    int total = j % 2 == 0 ? 25 + r.nextInt(60) : 300 + r.nextInt(700);
+                    for (int made = 0; made < total; ) {
+                        int n = pace.next(total - made, Math.max(0, end - now), made == 0);
+                        double ms = (n + SpeechPace.EXTRA) * cost * (0.9 + 0.3 * r.nextDouble());
+                        now += ms;
+                        pace.record(n, ms);
+                        if (now > end) {
+                            if (made > 0 && now - end > 50) mid++;
+                            end = now;
+                        }
+                        end += n * SpeechPace.FRAME_MS;
+                        made += n;
+                    }
+                    runs++;
+                }
+            }
+        }
+        check(mid <= runs / 1000, "短い文の後の長い文も、途中で途切れない: " + mid + "/" + runs);
+
         // 作るのが再生より遅い端末では、言葉の途中で切れないよう長めに作ってから鳴らす
         SpeechPace slow = new SpeechPace(14);
-        check(slow.next(300, 0) > 150, "遅い端末では長く作ってから鳴らす: " + slow.next(300, 0));
+        check(slow.next(300, 0, true) > 150, "遅い端末では長く作ってから鳴らす: " + slow.next(300, 0, true));
         // 途切れたら次から余裕を増やし、続けて途切れなければ元の早さに戻す
         SpeechPace uneven = new SpeechPace(5);
-        int quick = uneven.next(700, 0);
+        int quick = uneven.next(700, 0, true);
         uneven.gap(300);
-        int careful = uneven.next(700, 0);
+        int careful = uneven.next(700, 0, true);
         for (int i = 0; i < 200; i++) uneven.record(100, 128 * 5);
-        check(careful > quick + 10 && uneven.next(700, 0) < quick + 4, "途切れたあとは余裕を増やし、やがて戻す: "
-                + quick + "→" + careful + "→" + uneven.next(700, 0));
+        check(careful > quick + 10 && uneven.next(700, 0, true) < quick + 4, "途切れたあとは余裕を増やし、やがて戻す: "
+                + quick + "→" + careful + "→" + uneven.next(700, 0, true));
         // CPUが休んでいた直後の遅さを、続きの見込みに使いすぎない
         SpeechPace cold = new SpeechPace(5);
-        int n = cold.next(700, 0);
+        int n = cold.next(700, 0, true);
         cold.record(n, (n + SpeechPace.EXTRA) * 8);
-        check(cold.next(700, n * SpeechPace.FRAME_MS) < n + 10, "最初の1区切りが遅くても、続きは間に合う長さ");
+        check(cold.next(700, n * SpeechPace.FRAME_MS, false) < n + 10, "最初の1区切りが遅くても、続きは間に合う長さ");
         // 1回だけの大きな遅れのあと、元に戻る
         SpeechPace spike = new SpeechPace(3);
         spike.record(50, 5000);

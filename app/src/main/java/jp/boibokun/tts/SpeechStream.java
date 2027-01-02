@@ -20,6 +20,8 @@ final class SpeechStream {
         /** from から to の手前までを音（16bit・モノラル）にし、かかった時間を
          * SpeechPace に覚えさせる。 */
         byte[] render(T speech, int from, int to) throws Exception;
+        /** この文のあとに足す無音（バイト数）。 */
+        int silenceAfter(T speech);
     }
 
     /** 渡していない音がこれより多い間は、先を作るのを休む（約6秒）。 */
@@ -48,9 +50,14 @@ final class SpeechStream {
         playEndNs = System.nanoTime() + (long) (leftMs * 1e6);
     }
 
-    /** 全部の文を順に作る。合成用のスレッドで呼ぶ。 */
-    <T> void produce(Maker<T> maker) {
+    /**
+     * 全部の文を順に作る。合成用のスレッドで呼ぶ。
+     *
+     * @param lead 最初に鳴らす無音（バイト数）。その間に最初の音を作る
+     */
+    <T> void produce(Maker<T> maker, int lead) {
         try {
+            put(new byte[lead], false);
             for (String sentence : sentences) {
                 if (!awaitRoom()) return;
                 long t0 = System.nanoTime();
@@ -61,13 +68,14 @@ final class SpeechStream {
                 while (from < length) {
                     if (!awaitRoom()) return;
                     long t1 = System.nanoTime();
-                    int n = pace.next(length - from, leftMs());
+                    int n = pace.next(length - from, leftMs(), from == 0);
                     byte[] pcm = maker.render(speech, from, from + n);
                     long ns = System.nanoTime() - t1;
                     if (firstRenderMs < 0) firstRenderMs = ns / 1_000_000;
                     put(pcm, from > 0);
                     from += n;
                 }
+                put(new byte[maker.silenceAfter(speech)], false);
             }
         } catch (Throwable t) {
             synchronized (this) {

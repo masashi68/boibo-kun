@@ -124,6 +124,7 @@ public class DiagActivity extends BaseActivity {
                 SelectionReadService.AUTO_PREFS, MODE_PRIVATE);
         VoiceCatalog.Entry e = VoicePrefs.selectedEntry(this);
         String pkg = p.getString(SelectionReadService.AUTO_PACKAGE_KEY, "");
+        String tuned = VoicePrefs.tuning(this).summary();
         return "バージョン: " + Ui.versionName(this)
                 + "\n常駐 " + onOff(SelectionReadService.isServiceEnabled(this))
                 + " / Muse " + onOff(p.getBoolean(SelectionReadService.AUTO_KEY, false))
@@ -133,6 +134,7 @@ public class DiagActivity extends BaseActivity {
                         SelectionReadService.AUTO_OWN_KEY, false))
                 + " / " + e.character + " " + e.styleName
                 + " " + VoicePrefs.speedPercent(this) + "%"
+                + (tuned.isEmpty() ? "" : " / 調整 " + tuned)
                 + (pkg == null || pkg.isEmpty() ? "" : " / 対象 " + pkg);
     }
 
