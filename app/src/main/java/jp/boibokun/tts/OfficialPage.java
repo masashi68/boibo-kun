@@ -1,7 +1,7 @@
 package jp.boibokun.tts;
 
 /**
- * キャラの公式ページと、公式の絵を出していないキャラの理由。
+ * キャラの公式ページと、アイコンが公式の絵ではないキャラの説明。
  * 2027-01-02 に、ページを1つずつ開いて公式のものと確かめ、規約を読んで分けた。
  * キャラの権利元か作者のページで、できるだけ姿が見られるページにした。
  * Androidの部品を使わないので、tests/ui で確かめられる。
@@ -106,27 +106,30 @@ final class OfficialPage {
         }
     }
 
-    /** 公式の絵を出していない理由。絵を出しているキャラは null。 */
+    /** アイコンが公式の絵ではない理由。公式の絵を出しているキャラは null。 */
     static String noteOf(String character) {
         switch (character) {
             // 配り直しや、公式の絵をそのまま使うことを、規約で禁止している
             case "春日部つむぎ": case "雨晴はう": case "波音リツ": case "もち子さん":
             case "WhiteCUL": case "小夜/SAYO": case "ナースロボ＿タイプＴ":
             case "春歌ナナ": case "猫使アル": case "猫使ビィ": case "ぞん子":
-            case "離途": case "ユーレイちゃん":
+            case "離途": case "ユーレイちゃん": case "剣崎雌雄":
                 return "規約により、公式の絵は使えません。姿は公式ページで見られます";
             // アプリに入れて配ってよいかが、規約に書いていないか、読み取れない
             case "玄野武宏": case "白上虎太郎": case "青山龍星": case "雀松朱司":
             case "麒ヶ島宗麟": case "黒沢冴白": case "冥鳴ひまり": case "後鬼":
             case "ちび式じい": case "櫻歌ミコ": case "満別花丸": case "琴詠ニア":
             case "夜語トバリ": case "暁記ミタマ": case "里石ユカ": case "あいえるたん":
-            case "ブイブイ・コバコ": case "†聖騎士 紅桜†": case "剣崎雌雄":
-            case "栗田まろん": case "Voidoll":
+            case "ブイブイ・コバコ": case "栗田まろん": case "Voidoll":
                 return "公式の絵を使ってよいか、確認できていません。姿は公式ページで"
                         + "見られます";
             case "女声1": case "女声2": case "女声3": case "女声4": case "女声5":
             case "女声6": case "男声1": case "男声2": case "男声3":
                 return "この声にはキャラの絵がありません";
+            // 公式の絵ではないので、取り違えないように書く
+            case "†聖騎士 紅桜†":
+                return "絵は画像AIで作ったファンアートです。公式の姿は公式ページで"
+                        + "見られます";
             default:
                 return null;
         }

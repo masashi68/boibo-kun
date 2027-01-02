@@ -759,10 +759,10 @@ files = {os.path.basename(p): os.path.getsize(p) for p in
 assert faces and {f + ".webp" for f in faces.values()} == set(files), \
     f"face files differ: {sorted(faces.values())} / {sorted(files)}"
 names = set(re.findall(r'L, "([^"]+)",', read(JAVA_DIR + "/VoiceCatalog.java")))
-notice = [l.split() for l in read("app/src/main/assets/faces/NOTICE.txt").split("\n")]
+notice = [" ".join(l.split()) for l in read("app/src/main/assets/faces/NOTICE.txt").split("\n")]
 for character, face in faces.items():
     assert character in names, f"face of unknown character: {character}"
-    assert any(l[:2] == [character, face + ".webp"] for l in notice), \
+    assert any(f"{l} ".startswith(f"{character} {face}.webp ") for l in notice), \
         f"face without source in NOTICE: {character} {face}"
 assert sum(files.values()) < 150_000, f"faces too large: {sum(files.values())}"
 def light(c):
@@ -788,9 +788,12 @@ page_of, note_of = pages.split("static String noteOf(")
 paged = re.findall(r'case "([^"]+)":', page_of)
 assert sorted(paged) == sorted(names), f"official page missing or unused: {set(paged) ^ names}"
 noted = re.findall(r'case "([^"]+)":', note_of)
-assert sorted(noted) == sorted(names - set(faces)), \
-    f"reason for no picture missing or unused: {set(noted) ^ (names - set(faces))}"
-print("PASS face icons:", len(faces), "images with source,", len(names) - len(faces), "initials")
+# 公式の絵ではない絵（NOTICE の「公式の絵ではないもの」より後ろに書く）にも、説明を付ける
+_, fan = "\n".join(notice).split("公式の絵ではないもの")
+fan = {c for c, face in faces.items() if f"{c} {face}.webp" in fan}
+assert sorted(noted) == sorted((names - set(faces)) | fan), \
+    f"reason for no official picture missing or unused: {set(noted) ^ ((names - set(faces)) | fan)}"
+print("PASS face icons:", len(faces), "images with source (fan art", len(fan), "),", len(names) - len(faces), "initials")
 
 # ---- 読みの表: 書き間違い・重なり・カタカナ以外の混入 ----
 def table(name, most):

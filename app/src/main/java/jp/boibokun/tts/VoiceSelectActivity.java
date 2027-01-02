@@ -322,7 +322,7 @@ public class VoiceSelectActivity extends BaseActivity {
         }
     }
 
-    /** そのキャラの最後の行。公式ページと、公式の絵を出していない理由。 */
+    /** そのキャラの最後の行。公式ページと、アイコンが公式の絵ではない理由。 */
     private void addPageLink(Group g) {
         String url = OfficialPage.urlOf(g.character);
         if (url == null) return;

@@ -262,9 +262,9 @@ public class UiTest {
                 check(false, "face not distinct: " + c);
             }
         }
-        check(faces.size() == 43, "every initial differs from the others: " + faces.size());
+        check(faces.size() == 42, "every initial differs from the others: " + faces.size());
 
-        // ---- 公式ページと、絵を出していない理由 ----
+        // ---- 公式ページと、アイコンが公式の絵ではない理由 ----
         Map<String, Integer> notes = new TreeMap<>();
         for (String c : all.keySet()) {
             String url = OfficialPage.urlOf(c);
@@ -275,8 +275,9 @@ public class UiTest {
         }
         check(OfficialPage.urlOf("いないキャラ") == null, "every character has an https page");
         check(notes.toString().equals("{null=10, この声にはキャラの絵がありません=9, "
-                + "公式の絵を使ってよいか、確認できていません=21, 規約により、公式の絵は使えません=13}"),
-                "reasons for no picture: " + notes);
+                + "公式の絵を使ってよいか、確認できていません=19, 絵は画像AIで作ったファンアートです=1, "
+                + "規約により、公式の絵は使えません=14}"),
+                "reasons for no official picture: " + notes);
         System.out.println("ALL PASS (ui)");
     }
 }

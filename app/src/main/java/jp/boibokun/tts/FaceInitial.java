@@ -38,8 +38,7 @@ final class FaceInitial {
         switch (character) {
             case "小夜/SAYO":
                 return Tone.PINK;
-            case "櫻歌ミコ": case "†聖騎士 紅桜†": case "猫使アル": case "黒沢冴白":
-            case "女声5":
+            case "櫻歌ミコ": case "猫使アル": case "黒沢冴白": case "女声5":
                 return Tone.RED;
             case "波音リツ": case "雀松朱司":
                 return Tone.VERMILION;

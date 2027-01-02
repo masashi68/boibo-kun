@@ -14,7 +14,8 @@ import android.graphics.drawable.Drawable;
  * キャラの丸いアイコン。声の一覧、最初の画面の声の行、画面の端の丸
  * （ReadingMark）で使う。
  * 公式の決まりで、アプリに入れて配ってよいと分かった絵だけを使い、ほかの
- * キャラは頭文字にする。絵の出典と根拠は assets/faces/NOTICE.txt。
+ * キャラは頭文字にする。†聖騎士 紅桜†だけは、規約で認められたファンアート
+ * （画像AIの絵）。絵の出典と根拠は assets/faces/NOTICE.txt。
  * 絵を足すときは、imageOf の表・res/drawable-nodpi・NOTICE の3つをそろえる
  * （tests/run-tests.py が食い違いを調べる）。
  */
@@ -39,6 +40,7 @@ final class FaceIcon {
             case "東北イタコ": return R.drawable.face_itako;
             case "あんこもん": return R.drawable.face_anko;
             case "No.7": return R.drawable.face_no7;
+            case "†聖騎士 紅桜†": return R.drawable.face_benizakura;
             default: return 0;
         }
     }
