@@ -92,6 +92,8 @@ public class SelectionReadService extends AccessibilityService {
     static final String AUTO_OWN_KEY = "muse_auto_read_own";   // 自分の文章も読む（既定オフ）
     // LINE本文を診断ログに残すか（既定オフ。オフなら文字数と判定理由だけ）
     static final String DIAG_LINE_BODY_KEY = "diag_line_body";
+    // リプライの説明文で、元の文と返信の本文の間に入るLINEの決まり文句
+    static final String LINE_REPLY_JOINT_KEY = "line_reply_joint";
     // 状態インジケータ（画面端の、いまの声のキャラの丸）。サービス有効時のみ
     // 出るので、消えていたらオフと分かる。再生中は輪がオレンジになる。既定オン。
     static final String INDICATOR_KEY = "status_indicator";
@@ -578,6 +580,12 @@ public class SelectionReadService extends AccessibilityService {
         String speaker = ""; // LINEグループの発言者名（わからなければ空）
         String replyTo;        // リプライなら引用された人（わからなければ空）。違えば null
         boolean lineOwn;       // 自分のリプライか（文字の位置では見分けにくいもの）
+        LineReply.Piece piece; // LINE: 画面のどの部品か
+        List<BlockInfo> twins; // LINE: 同じ署名で、ほかの場所にもある画像
+        boolean card;          // LINE: リンクのカードの文か画像（読まない）
+        boolean underLink;     // LINE: URLのある発言のすぐ下か（診断用）
+        String replySplit;     // LINE: リプライの説明文を分けた手がかり（診断用）。違えば null
+        String linkName;       // LINE: 下のカードを見てURLに戻す前の文。違えば null
         LineOrder.Item line;   // LINE: 会話の中の位置（位置が取れなければ null）
         boolean unread;        // LINE: 「ここから未読メッセージ」より下か
         String text;
@@ -622,6 +630,13 @@ public class SelectionReadService extends AccessibilityService {
         // 「戻る」ボタン等の説明文だけのノードをトーク名と取り違えないため。
         boolean fromContentDescription;
         String plainText = ""; // getText() の文字列（トーク名判定用）
+
+        /** 同じ署名の画像のうち、先に出す側に、もう片方を覚えさせる。 */
+        void addTwin(BlockInfo other) {
+            if (twins == null) twins = new ArrayList<>();
+            twins.add(other);
+            if (other.twins != null) twins.addAll(other.twins);
+        }
     }
 
     private static String hashTextOf(BlockInfo info) {
@@ -763,6 +778,18 @@ public class SelectionReadService extends AccessibilityService {
     private final ArrayList<LineName> lineNamesNow = new ArrayList<>();
     // 今の画面の文字と画像の位置（リプライの吹き出しを見つけるため）
     private final ArrayList<LineReply.Piece> linePieces = new ArrayList<>();
+    private final LineCard lineCard = new LineCard();
+    private final LineReplyText lineReplyText = new LineReplyText();
+    // リプライの本文と引用（カードと取り違えないため）
+    private final LinkedHashSet<LineReply.Piece> lineReplyParts = new LinkedHashSet<>();
+    private static final String LINE_CARD_MARK = "【カード】";
+    // カードを初めて見た時刻（落ち着いて見えたら既読にする）
+    private final LinkedHashMap<String, Long> lineCardSeenAtMs = new LinkedHashMap<>();
+    private int lineListBottom = -1;   // 発言の一覧の下端（一覧の部品が取れなければ負）
+    // URLのすぐ下の画像で、その下がまだ見えないものを見つけた時刻。カードの画像か
+    // 写真か、下が見えるまで待つ。見えないままなら写真として読む
+    private long lineWaitSinceMs = 0;
+    private static final long LINE_PICTURE_WAIT_MS = 2000;
     // 今の画面と前回の画面にある、字の無い顔文字・絵文字だけの文。もともと
     // 発言候補に入らないので、読まなかったことを診断に残すためだけに使う
     private LinkedHashSet<String> lineFacesNow = new LinkedHashSet<>();
@@ -1329,6 +1356,7 @@ public class SelectionReadService extends AccessibilityService {
 
     private void diag(String pkg, String eventKind, String result,
                       String candidate, boolean candidateIsLine) {
+        if (candidate != null) candidate = LineCard.asArrived(candidate);
         // 「スキャン実行」「既読のみ」は同内容なら間引く（定期スキャンは
         // diagPeriodic 側で30秒間引き済みなので対象外）。
         if ("scan".equals(eventKind) && result != null) {
@@ -1716,6 +1744,10 @@ public class SelectionReadService extends AccessibilityService {
             }
         }
         trimSeen();
+        if (!seenLoaded) {
+            lineReplyText.restore(getSharedPreferences(AUTO_PREFS, MODE_PRIVATE)
+                    .getString(LINE_REPLY_JOINT_KEY, ""));
+        }
         seenLoaded = true;
         seenGeneration = gen;
         seenDirty = false;
@@ -1815,6 +1847,7 @@ public class SelectionReadService extends AccessibilityService {
             LinkedHashMap<String, BlockInfo> blocks = new LinkedHashMap<>();
             lineButtonExcludedThisScan.clear();
             linePieces.clear();
+            lineListBottom = -1;
             lineInputTop = -1;
             museInputText = "";
             museHintShown = false;
@@ -1828,6 +1861,7 @@ public class SelectionReadService extends AccessibilityService {
                     if (isFaceOnly(p.text)) lineFacesNow.add(p.text);
                 }
                 takeLineReplies(blocks, screenWidth, screenHeight);
+                takeLineCards(blocks, screenWidth, screenHeight);
                 // 送信者名表示と入力欄より下のボタン名等は、包含除去や
                 // 既読判定より前の段階で発言候補から外す。名前を文脈
                 // （直上の発言）や既出記録に入れないためでもある。
@@ -1850,7 +1884,7 @@ public class SelectionReadService extends AccessibilityService {
                 long recordNow = nowMs();
                 for (BlockInfo b : blocks.values()) {
                     if (b.mediaLabel != null || b.quotePreview
-                            || b.combinedParent
+                            || b.combinedParent || b.card
                             || isLineHeaderBlock(b, screenHeight)) continue;
                     String clean = cleanLineForReading(b.text);
                     if (clean.length() >= 2 && lineUiReason(clean) == null) {
@@ -2337,6 +2371,21 @@ public class SelectionReadService extends AccessibilityService {
                     }
                     if (info.line.ownHash != null) hash = info.line.ownHash;
                 }
+                if (info.linkName != null && seenHashes.contains(hashFor(kind, lineSeenKey(
+                        cleanLineForReading(info.linkName), lineContext.get(info))))) {
+                    markSeen(hash); // カードが出る前に、「外部リンク」も本文として読んだ
+                }
+                if (info.card) {
+                    // カードは、読む代わりに、落ち着いて見えたら既読にする
+                    Long since = lineCardSeenAtMs.putIfAbsent(hash, now);
+                    if (since != null && now - since >= AUTO_STABLE_MIN_MS
+                            && !seenHashes.contains(hash)) {
+                        markSeen(hash);
+                        markSeen(plainHash);
+                        if (isMedia) mediaSeenAtMs.put(hash, now);
+                    }
+                    continue;
+                }
                 // LINE本文の既出記録は包含除去前の子ブロック単位で
                 // 済ませてある（結合ブロックを記録すると引用判定が
                 // 自分自身に当たって効かなくなるため）。
@@ -2346,6 +2395,10 @@ public class SelectionReadService extends AccessibilityService {
                         diag(pkg, periodic ? "periodic" : "scan",
                                 "カード文言として除外(URL/リンクプレビューのみ)",
                                 rawBlock);
+                        if (isLine && LineCard.hasUrl(rawBlock)) {
+                            appendLineSkipDiag("URLだけの発言 説明文にURLの文字"
+                                    + (LineCard.isNameless(rawBlock) ? "なし" : "あり"), 0);
+                        }
                     }
                     pendingBlocks.remove(hash);
                     continue;
@@ -2751,6 +2804,7 @@ public class SelectionReadService extends AccessibilityService {
                         rb.boundsLabel += " リプライ(相手の名前"
                                 + (rb.replyTo.isEmpty() ? "なし)" : "あり)");
                     }
+                    if (info.replySplit != null) rb.boundsLabel += info.replySplit;
                     if (isLine) rb.boundsLabel += lineSpotLabel(info, now);
                     if (info.museHidden) rb.boundsLabel += MUSE_HIDDEN_LABEL;
                     if (!isLine && lastScrollAtMs > 0 && now - lastScrollAtMs <= 5000) {
@@ -3890,6 +3944,11 @@ public class SelectionReadService extends AccessibilityService {
                 lineInputTop = nodeBounds.top;
             }
         }
+        if (isLine && node.getClassName() != null
+                && node.getClassName().toString().endsWith("RecyclerView")
+                && nodeBounds.width() >= museScreenWidth * 0.95f) {
+            lineListBottom = Math.max(lineListBottom, nodeBounds.bottom);
+        }
         // Museの長い返事は下のほうが画面の外にある。見えている返事の枠の
         // 中なら、画面の外の文も続きとして集める（枠ごと見えないものや、
         // 別の画面の部品は集めない）。
@@ -3908,8 +3967,8 @@ public class SelectionReadService extends AccessibilityService {
                 lineButtonExcludedThisScan.add(desc);
                 desc = "";
             }
-            String best = desc.length() > text.length() ? desc : text;
-            if (isLine && !best.isEmpty()) addLinePiece(best, nodeBounds);
+            String words = isLine && !LineReplyText.isReply(desc) ? LineCard.restoreUrl(desc) : desc;
+            String best = desc.length() > text.length() ? words : text;
             // LINEの画面下部ボタン（「カメラ」「音声メッセージ」等）は
             // 説明文だけのボタンで、未読区切りより下にあると発言として
             // 読まれてしまう。getText() が空でクラス名が Button で
@@ -3926,8 +3985,9 @@ public class SelectionReadService extends AccessibilityService {
             // キャプション等の本文があるノードは通常テキストとして扱う。
             // ボタンはメディア判定でも拾わない。子孫の本文は通常どおり
             // 集める（ボタン内のラベル等）。
-            String[] media = isLine && !buttonDescOnly
-                    ? detectLineMedia(node, text, desc, nodeBounds) : null;
+            // リプライと、URLのある発言は、「動画」等の言葉があっても写真や動画ではない。
+            String[] media = isLine && !buttonDescOnly && !LineReplyText.isReply(desc)
+                    && !LineCard.mayHaveUrl(desc) ? detectLineMedia(node, text, desc, nodeBounds) : null;
             if (buttonDescOnly) best = "";
             if (isLine && media == null && !buttonDescOnly && text.isEmpty()
                     && !desc.isEmpty() && isLineIcon(nodeClass, nodeBounds)) {
@@ -3937,9 +3997,18 @@ public class SelectionReadService extends AccessibilityService {
                 lineButtonExcludedThisScan.add(desc.length() + "字 (" + nodeClass + ")");
                 best = "";
             }
+            LineReply.Piece piece = null;
+            if (isLine && (media != null || !(best.isEmpty() && desc.isEmpty()))) {
+                boolean view = text.isEmpty() && nodeClass.endsWith("ImageView");
+                // 端が切れて小さく見えている画像は、メディアの大きさに足りない
+                piece = addLinePiece(desc.length() > text.length() ? words : text, nodeBounds,
+                        !text.isEmpty(),
+                        media != null || view && nodeBounds.width() >= museScreenWidth * 0.3f,
+                        text.isEmpty() && best.isEmpty() || view);
+            }
             if (media != null) {
-                if (best.isEmpty()) addLinePiece("", nodeBounds);
                 BlockInfo info = new BlockInfo();
+                info.piece = piece;
                 info.text = media[0];
                 info.mediaLabel = media[0];
                 info.mediaReason = media[1];
@@ -3951,11 +4020,17 @@ public class SelectionReadService extends AccessibilityService {
                 info.plainText = text;
                 BlockInfo prev = out.get(info.hashText);
                 if (prev == null || leftOf(info) < leftOf(prev)) {
+                    if (prev != null) info.addTwin(prev);
                     out.put(info.hashText, info);
+                } else {
+                    prev.addTwin(info);
                 }
             } else if (best.length() >= minChars && hasEnoughLetters(best, minChars)) {
                 BlockInfo info = new BlockInfo();
                 info.text = best;
+                // 並びや既読の判断には、届いたままの文を使う
+                if (isLine && !best.equals(LineCard.asArrived(best))) info.hashText = desc;
+                info.piece = piece;
                 // getText() に文字が無く説明文だけのノード（「戻る」ボタン等）は
                 // 由来を記録する。getText() があるノードは、説明文の方が長くて
                 // text にそちらを採用していてもトーク名候補になり得る
@@ -4037,7 +4112,7 @@ public class SelectionReadService extends AccessibilityService {
         if (isLine && !visible) {
             // 返信の本文だけが画面の外にあるときも、引用を発言として読まない
             String text = flatten(node.getText());
-            if (!text.isEmpty()) addLinePiece(text, nodeBounds);
+            if (!text.isEmpty()) addLinePiece(text, nodeBounds, true, false, false);
         }
         Rect outerFrame = museFrameNow;
         if (!isLine && outerFrame == null && visible && !node.isEditable()
@@ -4082,10 +4157,12 @@ public class SelectionReadService extends AccessibilityService {
         diag(pkg, periodic ? "periodic" : "scan", "顔文字・絵文字だけのため読まない", text);
     }
 
-    private void addLinePiece(String text, Rect bounds) {
-        if (bounds.width() > 0 && bounds.height() > 0) {
-            linePieces.add(new LineReply.Piece(text, bounds));
-        }
+    private LineReply.Piece addLinePiece(String text, Rect bounds, boolean plain,
+                                         boolean picture, boolean icon) {
+        if (bounds.width() <= 0 || bounds.height() <= 0) return null;
+        LineReply.Piece piece = new LineReply.Piece(text, bounds, plain, picture, icon);
+        linePieces.add(piece);
+        return piece;
     }
 
     /**
@@ -4095,11 +4172,17 @@ public class SelectionReadService extends AccessibilityService {
      */
     private void takeLineReplies(LinkedHashMap<String, BlockInfo> blocks,
                                  int screenWidth, int screenHeight) {
+        splitLineReplies(blocks);
         LinkedHashSet<String> names = new LinkedHashSet<>(lineSenderNames);
         for (BlockInfo b : blocks.values()) {
             if (isLineNameLabel(b, screenWidth, screenHeight)) names.add(b.text.trim());
         }
+        lineReplyParts.clear();
         for (LineReply reply : LineReply.find(linePieces, screenWidth, screenHeight, names)) {
+            lineReplyParts.add(reply.body);
+            for (LineReply.Piece p : linePieces) {
+                if (reply.covers(p.at)) lineReplyParts.add(p);
+            }
             blocks.values().removeIf(b -> b.bounds != null
                     && (reply.covers(b.bounds) || isWholeReply(b, reply)));
             for (BlockInfo b : blocks.values()) {
@@ -4110,6 +4193,114 @@ public class SelectionReadService extends AccessibilityService {
                 b.replyTo = speakableName(LineSpeech.of(reply.to));
                 b.lineOwn = reply.own;
             }
+        }
+    }
+
+    /**
+     * 吹き出し全体の説明文として届いたリプライを、返信の本文だけにする。既読と
+     * 並びの判定には、元の説明文を使い続ける。
+     */
+    private void splitLineReplies(LinkedHashMap<String, BlockInfo> blocks) {
+        List<BlockInfo> byTop = new ArrayList<>();
+        for (BlockInfo b : blocks.values()) {
+            if (b.mediaLabel == null && b.bounds != null) byTop.add(b);
+        }
+        // 上にある発言への返信が多いので、上から順に見る
+        byTop.sort(Comparator.comparingInt(b -> b.bounds.top));
+        String before = lineReplyText.joint();
+        for (BlockInfo b : byTop) { // 先に全部見て、分け方を覚える
+            if (lineReplyText.parse(b.text) == null) lineReplyText.see(b.text);
+        }
+        for (BlockInfo b : byTop) {
+            LineReplyText.Parts parts = lineReplyText.parse(b.text);
+            if (parts == null) {
+                lineReplyText.see(b.text);
+                lineReplyText.see(LineCard.asArrived(b.text));
+                lineReplyText.see(LineCard.dropLinkName(b.text));
+                continue;
+            }
+            b.hashText = b.text;
+            b.quoteHint = false;
+            b.ownQuoteHint = false;
+            b.replyTo = speakableName(LineSpeech.of(parts.to));
+            b.replySplit = parts.body == null ? " 本文の始まりがわからない"
+                    : parts.sure ? " つなぎ「" + lineReplyText.joint() + "」" : " つなぎは未確定";
+            // 本文がわからないときは、元の文を読まずに、返信が来たことだけ伝える
+            b.text = parts.body == null ? "内容は画面で見てください" : LineCard.restoreUrl(parts.body);
+            lineReplyText.see(LineCard.asArrived(b.text));
+            int at = linePieces.indexOf(b.piece);
+            if (at >= 0) {
+                b.piece = b.piece.replyOnly(b.text);
+                linePieces.set(at, b.piece);
+            }
+        }
+        String joint = lineReplyText.joint();
+        if (!joint.equals(before)) {
+            getSharedPreferences(AUTO_PREFS, MODE_PRIVATE).edit()
+                    .putString(LINE_REPLY_JOINT_KEY, joint).apply();
+        }
+    }
+
+    /**
+     * URLの下に出るカードの文と画像に印を付ける。印の付いたものは読まず、名前や
+     * 引用としても扱わない。
+     */
+    private void takeLineCards(LinkedHashMap<String, BlockInfo> blocks,
+                               int screenWidth, int screenHeight) {
+        List<BlockInfo> shown = new ArrayList<>(blocks.values());
+        if (isLineListScreen(shown, screenHeight) || lineInputSeenAtMs > 0 && lineInputTop <= 0
+                && detectLineTalkTitleBlock(shown, screenHeight) == null) {
+            lineCard.clear(); // トーク一覧の名前と文も、縦に続いている
+            return;
+        }
+        // 一覧の下端がわからなければ、入力欄との間に少し空きがあるものとする
+        int bottom = lineListBottom > 0 ? lineListBottom
+                : (lineInputTop > 0 ? lineInputTop : screenHeight) - Math.round(screenHeight * 0.02f);
+        lineCard.find(linePieces, screenWidth, screenHeight, bottom, lineReplyParts, lineSenderNames);
+        if (lineCard.waiting.isEmpty()) lineWaitSinceMs = 0;
+        else if (lineWaitSinceMs == 0) lineWaitSinceMs = nowMs();
+        boolean waited = lineWaitSinceMs > 0 && nowMs() - lineWaitSinceMs >= LINE_PICTURE_WAIT_MS;
+        // 吹き出しの中にも本文が届いていれば、片方だけを読む。URLがあると文が違って
+        // 見えるので、ここで外す
+        blocks.values().removeIf(b -> lineCard.repeated.contains(b.piece));
+        for (BlockInfo b : new ArrayList<>(blocks.values())) {
+            if (b.piece == null) continue;
+            String joined = lineCard.joinedUrl(b.text);
+            if (joined != null) {
+                b.linkName = b.text;
+                if (b.hashText == null) b.hashText = b.text;
+                b.text = joined;
+            }
+            b.underLink = lineCard.below.contains(b.piece);
+            boolean wait = !waited && lineCard.waiting.contains(b.piece);
+            if (!wait && !lineCard.pieces.contains(b.piece)) continue;
+            BlockInfo other = null; // 同じ大きさの、カードではない写真
+            if (b.twins != null) {
+                for (BlockInfo t : b.twins) {
+                    if (!lineCard.pieces.contains(t.piece) && !lineCard.waiting.contains(t.piece)) other = t;
+                }
+            }
+            if (other != null) blocks.put(hashTextOf(b), other);
+            else if (wait) blocks.values().remove(b);
+            else {
+                // 読まないだけで、並びや過去分かどうかの判断には、発言と同じように使う。
+                // 人が題名と同じ文を書いたときに既読と取り違えないよう、別の文にする
+                b.card = true;
+                if (b.hashText != null) b.hashText = LINE_CARD_MARK + b.hashText;
+                b.text = LINE_CARD_MARK + b.text;
+            }
+        }
+        while (lineCardSeenAtMs.size() > 200) {
+            lineCardSeenAtMs.remove(lineCardSeenAtMs.keySet().iterator().next());
+        }
+        for (LineCard.Found card : lineCard.cards) {
+            if (!card.fresh) continue;
+            StringBuilder line = new StringBuilder("リンクのカード(" + card.why + ")");
+            for (LineReply.Piece p : card.texts) {
+                line.append(' ').append(p.text.length()).append("字 ").append(rectLabel(p.at, screenWidth))
+                        .append(" 上端").append(p.at.top).append(" 高さ").append(p.at.height());
+            }
+            appendLineSkipDiag(line.toString(), 0);
         }
     }
 
@@ -5066,7 +5257,7 @@ public class SelectionReadService extends AccessibilityService {
                 blocks.entrySet().iterator();
         while (it.hasNext()) {
             BlockInfo b = it.next().getValue();
-            if (bar != null && b.mediaLabel == null && b.bounds != null
+            if (bar != null && b.mediaLabel == null && b.bounds != null && !b.card
                     && Math.abs(b.bounds.top - bar.top) <= screenHeight * 0.006f
                     && Math.abs(b.bounds.bottom - bar.bottom) <= screenHeight * 0.006f) {
                 it.remove();
@@ -5077,7 +5268,7 @@ public class SelectionReadService extends AccessibilityService {
                 continue;
             }
             boolean label = isLineNameLabel(b, screenWidth, screenHeight);
-            if (b.mediaLabel == null
+            if (b.mediaLabel == null && !b.card
                     && (label || lineSenderNames.contains(b.text.trim()))) {
                 it.remove();
                 // 返信の引用の中にある名前は、発言者ではない
@@ -5357,7 +5548,7 @@ public class SelectionReadService extends AccessibilityService {
 
     /** LINE用: 末尾の既読・時刻や日付区切りを取り除いて本文だけ残す。 */
     private String cleanLineForReading(String block) {
-        String t = cleanForReading(block);
+        String t = cleanForReading(LineCard.dropLinkName(block));
         t = t.replaceAll("\\s*既読\\s*$", "");
         t = t.replaceAll("\\s*(午前|午後)?\\s*[0-9]{1,2}:[0-9]{2}\\s*$", "");
         t = t.replaceAll("\\s*既読\\s*$", "");
@@ -5506,6 +5697,7 @@ public class SelectionReadService extends AccessibilityService {
      */
     private String stripLineQuote(String block, BlockInfo info, long now) {
         lastQuoteDiag = "";
+        if (info.replySplit != null) return block; // 元の文はもう外してある
         if (info.quotePreview) {
             setQuoteDiag(block, "", "構造判定");
             return null;
@@ -5609,7 +5801,7 @@ public class SelectionReadService extends AccessibilityService {
         if (sw <= 0 || sh <= 0) return;
         List<BlockInfo> cands = new ArrayList<>();
         for (BlockInfo b : blocks.values()) {
-            if (b.mediaLabel != null || b.bounds == null) continue;
+            if (b.mediaLabel != null || b.bounds == null || b.card) continue;
             String clean = cleanLineForReading(b.text);
             if (clean.length() >= 2 && lineUiReason(clean) == null) {
                 cands.add(b);
@@ -6032,14 +6224,19 @@ public class SelectionReadService extends AccessibilityService {
         for (BlockInfo b : kept) {
             if (b.bounds == null) continue;
             blocks.add(b);
-            texts.add(hashTextOf(b));
+            String text = hashTextOf(b);
+            texts.add(b.card && text.startsWith(LINE_CARD_MARK)
+                    ? text.substring(LINE_CARD_MARK.length()) : text);
         }
         int[] tops = new int[blocks.size()];
         int[] bottoms = new int[blocks.size()];
+        boolean[] cards = new boolean[blocks.size()];
         for (int i = 0; i < tops.length; i++) {
             tops[i] = blocks.get(i).bounds.top;
             bottoms[i] = blocks.get(i).bounds.bottom;
+            cards[i] = blocks.get(i).card;
         }
+        lineOrder.setCards(cards);
         if (dividerTop < 0 && !lineBaselineSettling && lineOrder.isApart(texts, tops, bottoms)) {
             // 返信の引用を押すと元の発言へ、「↓」を押すと一番下へ飛ぶ。画面の
             // 中身のほうが、スクロールの知らせより先に変わることがある。
@@ -6181,7 +6378,8 @@ public class SelectionReadService extends AccessibilityService {
 
     /** 診断用: 画面のどこにあり、区切りより下か、直前にスクロールしたか。 */
     private String lineSpotLabel(BlockInfo info, long now) {
-        return " 上端" + (info.bounds != null ? info.bounds.top : -1)
+        return (info.underLink ? " URLのすぐ下" : "")
+                + " 上端" + (info.bounds != null ? info.bounds.top : -1)
                 + (info.unread ? " 区切りの下" : "")
                 + (lastScrollAtMs > 0 && now - lastScrollAtMs <= 5000
                         ? " スクロール" + (now - lastScrollAtMs) + "ms前 番号"
@@ -6369,6 +6567,7 @@ public class SelectionReadService extends AccessibilityService {
             boolean contained = false;
             BlockInfo apart = null; // Museで、離れた場所にある同じ文を含むもの
             for (BlockInfo k : kept) {
+                if (k.card != block.card) continue;
                 boolean kMedia = k.mediaLabel != null;
                 boolean bMedia = block.mediaLabel != null;
                 if (kMedia && bMedia) {

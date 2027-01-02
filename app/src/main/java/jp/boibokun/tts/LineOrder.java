@@ -44,6 +44,7 @@ final class LineOrder {
     private int[] shownTops = new int[0];
     private int shownBase;
     private boolean linked; // 今の画面に、前に見た発言があったか
+    private boolean[] cards = new boolean[0]; // 今の画面の、リンクのカードの文か
     private int lastKey = Integer.MAX_VALUE; // 今の画面より前に見た中で、一番下の位置
 
     /** 別のトークを開いた。 */
@@ -59,6 +60,14 @@ final class LineOrder {
 
     boolean hasDivider() {
         return divided;
+    }
+
+    /**
+     * 次に調べる画面のうち、どれがリンクのカードの文か。カードは発言より後から出て、
+     * その分だけ下の発言を押し下げる。
+     */
+    void setCards(boolean[] cards) {
+        this.cards = cards;
     }
 
     /** 今の画面に、前に見た発言が1つも無いか（離れた所へ飛んだか）。 */
@@ -244,7 +253,8 @@ final class LineOrder {
                 // 間の画像が後から開くと間隔は変わる。離れていた範囲どうしは、
                 // 1つしか無い長めの文でだけつなぐ。
                 int sum = score[q] + (off <= 40 ? 8 : cut ? 7 : off >= APART ? -4
-                        : off <= 700 && (sure[p] || sure[q]) ? 2 : -6);
+                        : off <= 700 && (sure[p] || sure[q])
+                        || isPushed(upper, item, j, i, tops, bottoms) ? 2 : -6);
                 if (sum > chained) {
                     chained = sum;
                     from[p] = q;
@@ -282,6 +292,16 @@ final class LineOrder {
         // たまたまあった文と区別できない
         return missing < matched && (matched > 1 || (tops.length <= 2
                 && known.get(pairs.get(best)[1]).scan == scan - 1));
+    }
+
+    /** さっきまで続いていた2つの発言の間に、カードが出て、下が押し下げられたか。 */
+    private boolean isPushed(Item upper, Item item, int above, int at, int[] tops, int[] bottoms) {
+        if (upper.scan != scan - 1 || item.scan != scan - 1 || at - above < 2) return false;
+        for (int i = above + 1; i < at; i++) {
+            if (i >= cards.length || !cards[i]) return false;
+        }
+        long grown = (long) tops[at] - tops[above] - (item.key - upper.key);
+        return grown > 0 && grown <= tops[at] - bottoms[above];
     }
 
     private static int count(List<String> texts, String text) {

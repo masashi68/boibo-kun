@@ -19,6 +19,8 @@ LINEの顔文字と絵文字（tests/line/）は、外すものと、外して�
 通信の行き先と失敗の扱いを、GitHubの代わりを置いて調べる（つながない）。
 LINEの未読を読む順番（tests/service/ の LineUnreadTest と LineOrderTest）は、
 トークの開き方と送り方を変えて、上から1回ずつ読むかを調べる。
+LINEのリンクのカードとリプライ（LineCardTest と LineReplyTextTest）は、部品の
+届き方を変えて、カードと元の文を読まず、ふつうの発言が抜けないかを調べる。
 画面（tests/ui/）は、状態の言葉、声の検索、コピーする診断の文のほか、画面の登録漏れと
 版の番号の食い違い、顔の絵と出典の食い違いを調べる。
 使い方: python3 tests/run-tests.py
@@ -869,7 +871,8 @@ with tempfile.TemporaryDirectory() as d:
     shutil.copytree(os.path.join(ROOT, "tests", "service"), sd)
     for name in ["SelectionReadService.java", "TextPlayer.java",
                  "VoiceTuning.java", "VoiceMix.java",
-                 "LineSpeech.java", "LineReply.java", "LineOrder.java"]:
+                 "LineSpeech.java", "LineReply.java", "LineOrder.java",
+                 "LineCard.java", "LineReplyText.java"]:
         shutil.copy(os.path.join(
             ROOT, "app/src/main/java/jp/boibokun/tts", name),
             os.path.join(sd, "jp/boibokun/tts", name))
@@ -879,7 +882,8 @@ with tempfile.TemporaryDirectory() as d:
             if f.endswith(".java"):
                 sources.append(os.path.relpath(os.path.join(root, f), sd))
     subprocess.run([JAVAC, "-encoding", "UTF-8"] + sources, cwd=sd, check=True)
-    for test in ["LineOrderTest", "LineUnreadTest", "ServiceTest"]:
+    for test in ["LineOrderTest", "LineReplyTextTest", "LineCardTest", "LineUnreadTest",
+                 "ServiceTest"]:
         subprocess.run([JAVA, "jp.boibokun.tts." + test], cwd=sd, check=True)
 
     # ---- TTSエンジン（小説アプリなどからの読み上げ）の実動テスト ----

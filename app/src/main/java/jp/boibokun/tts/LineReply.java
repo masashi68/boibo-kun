@@ -22,10 +22,28 @@ final class LineReply {
     static final class Piece {
         final String text;
         final Rect at;
+        final boolean plain;   // 説明文ではなく、画面の文字として届いたか
+        final boolean picture; // 写真・スタンプなどの画像か
+        final boolean icon;    // ボタンや顔の画像など、発言ではない部品の説明文か
+        final boolean reply;   // 説明文から返信の本文だけを取り出した、リプライの吹き出しか
 
-        Piece(String text, Rect at) {
+        Piece(String text, Rect at, boolean plain, boolean picture, boolean icon) {
+            this(text, at, plain, picture, icon, false);
+        }
+
+        private Piece(String text, Rect at, boolean plain, boolean picture, boolean icon,
+                      boolean reply) {
             this.text = text;
             this.at = at;
+            this.plain = plain;
+            this.picture = picture;
+            this.icon = icon;
+            this.reply = reply;
+        }
+
+        /** 同じ場所で、文を返信の本文だけにしたもの。 */
+        Piece replyOnly(String body) {
+            return new Piece(body, at, plain, picture, icon, true);
         }
     }
 

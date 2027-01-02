@@ -121,12 +121,37 @@ public class LineOrderTest {
                 "order: 区切りの下の空き");
     }
 
+    static void pushed() {
+        // 「外部リンク」と短い発言の間に、後からカードが出る
+        for (int card = 0; card < 2; card++) {
+            LineOrder o = new LineOrder();
+            List<LineOrder.Item> a = o.place(Arrays.asList("外部リンク", "うん"),
+                    new int[]{1800, 1920}, new int[]{1900, 2020}, -1, false, false);
+            o.setCards(new boolean[]{false, card == 1, card == 1, false});
+            List<LineOrder.Item> b = o.place(Arrays.asList("外部リンク", "題名です", "説明です", "うん"),
+                    new int[]{1060, 1620, 1740, 1920}, new int[]{1160, 1730, 1830, 2020}, -1, false, false);
+            check((b.get(3) == a.get(1)) == (card == 1) && rising(b),
+                    "order: 間に出たものが" + (card == 1 ? "カードなら同じ発言" : "発言なら別の発言"));
+        }
+        // 続いていなかったものは、間がカードでも同じ発言とみなさない
+        LineOrder o = new LineOrder();
+        List<LineOrder.Item> a = place(o, 300, -1, false, false, "外部リンク", "うん", "ながめの発言1", "ながめの発言2");
+        place(o, 300, -1, false, false, talk(1, 9));
+        place(o, 300, -1, false, false, talk(8, 16));
+        o.setCards(new boolean[]{false, false, true, false});
+        List<LineOrder.Item> b = o.place(Arrays.asList("ながめの発言15", "外部リンク", "題名です", "うん"),
+                new int[]{300, 400, 900, 1100}, new int[]{380, 480, 1090, 1180}, -1, false, false);
+        check(b.get(1) != a.get(0) && b.get(3) != a.get(1) && o.isNewest(b.get(3)),
+                "order: 前に見た「外部リンク」とは別のもの");
+    }
+
     public static void main(String[] args) {
         scrolling();
         divider();
         sameWords();
         jumps();
         hidden();
+        pushed();
         System.out.println("ALL PASS (LineOrder)");
     }
 }
