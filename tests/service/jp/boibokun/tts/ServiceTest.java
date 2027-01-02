@@ -1265,8 +1265,9 @@ public class ServiceTest {
                 {"鈴木次郎", "もう一つの過去の発言です"},
                 {"佐藤花子", "グループの新しい発言です"}});
         settle(3000);
-        check(spoken().equals(Arrays.asList("グループの新しい発言です")),
-                "group-sender only body read: " + spoken());
+        // v0.6.23: 名前だけを発言として読まず、本文の前に付けて読む
+        check(String.join("", spoken()).equals("佐藤花子、グループの新しい発言です"),
+                "group-sender name before body: " + spoken());
         String diag = diagLog();
         // 送信者2人分、各名前につき1回だけ（再スキャンで増えない）
         check(countOccurrences(diag, "送信者名として除外（4字）") == 2,
@@ -1913,10 +1914,12 @@ public class ServiceTest {
 
     /** 会話の一部（5行）を、向きのわからないスクロールのあとに表示する。 */
     static void museRows(List<String> rows, int from) {
-        AccessibilityEvent e = new AccessibilityEvent();
-        e.type = AccessibilityEvent.TYPE_VIEW_SCROLLED;
-        e.pkg = MUSE;
-        service.onAccessibilityEvent(e);
+        if (!museSilent) {
+            AccessibilityEvent e = new AccessibilityEvent();
+            e.type = AccessibilityEvent.TYPE_VIEW_SCROLLED;
+            e.pkg = MUSE;
+            service.onAccessibilityEvent(e);
+        }
         AccessibilityNodeInfo root = node(MUSE, "", 0, 0, 1080, 2400);
         int y = 200;
         for (String row : rows.subList(from, from + 5)) {
@@ -1928,10 +1931,203 @@ public class ServiceTest {
             root.children.add(box);
             y = bottom + 60;
         }
-        root.children.add(node(MUSE, "メッセージ", 185, 2260, 420, 2320));
+        root.children.add(node(MUSE, museInput != null ? museInput : "メッセージ", 185, 2260, 420, 2320));
         AccessibilityService.root = root;
         event(MUSE);
     }
+
+    /**
+     * 実機の位置に合わせたLINEグループ画面。rows は {名前, 本文, 引用元の名前}。
+     * 名前が空なら同じ人の続き、"自分" なら自分の発言。bar は入力欄の上の
+     * 新着表示（無ければ null）。
+     */
+    static void lineRealGroup(String bar, String react, String[]... rows) {
+        AccessibilityNodeInfo root = node(LINE, "", 0, 0, 1080, 2400);
+        root.children.add(node(LINE, "集まり(492)", 190, 180, 710, 230));
+        int y = 2040;
+        for (String[] r : rows) y -= r.length > 2 ? 250 : 160;
+        for (String[] r : rows) {
+            boolean mine = r[0].equals("自分");
+            if (!mine && !r[0].isEmpty()) {
+                AccessibilityNodeInfo icon = descNode(LINE, r[0] + "のプロフィール画像", 22, y, 105, y + 83);
+                icon.className = "android.widget.ImageView";
+                root.children.add(icon);
+                root.children.add(node(LINE, r[0], 122, y + 4, 122 + r[0].length() * 30, y + 34));
+            }
+            int top = y + 50;
+            AccessibilityNodeInfo box = descNode(LINE, react, mine ? 560 : 118, top, mine ? 1040 : 840,
+                    top + (r.length > 2 ? 190 : 96));
+            if (r.length > 2) {
+                box.children.add(node(LINE, r[2], 234, top + 25, 430, top + 60));
+                box.children.add(node(LINE, "引用された発言なのだ", 234, top + 65, 500, top + 95));
+                top += 100;
+            }
+            AccessibilityNodeInfo body = node(LINE, r[1], mine ? 600 : 154, top + 22, mine ? 1010 : 800, top + 74);
+            body.desc = react;
+            box.children.add(body);
+            root.children.add(box);
+            y += r.length > 2 ? 250 : 160;
+        }
+        if (bar != null) root.children.add(node(LINE, bar, 33, 2115, 430, 2171));
+        AccessibilityNodeInfo input = node(LINE, "メッセージを入力", 380, 2236, 850, 2310);
+        input.editable = true;
+        root.children.add(input);
+        AccessibilityService.root = root;
+        event(LINE);
+    }
+
+    // v0.6.23: グループでは発言者が変わったときだけ、名前を先に読む
+    static void lineSpeakerNames() throws Exception {
+        freshService();
+        String[] old = {"佐藤", "前からある発言です"};
+        lineRealGroup(null, "", old);
+        settle(4000);
+        check(spoken().isEmpty(), "speaker baseline: " + spoken());
+        String[][] add = {{"鈴木🌸", "一つ目の発言です"}, {"", "二つ目の発言です"},
+                {"佐藤", "返信の発言です", "鈴木🌸"}, {"", "続きの発言です"},
+                {"自分", "自分の発言なのだ"}, {"佐藤", "最後の発言です"}};
+        List<String[]> rows = new ArrayList<>();
+        rows.add(old);
+        String[] want = {"鈴木、一つ目の発言です", "二つ目の発言です", "佐藤、返信の発言です",
+                "続きの発言です", "", "最後の発言です"};
+        for (int i = 0; i < add.length; i++) {
+            AudioTrack.SPOKEN.clear();
+            rows.add(add[i]);
+            lineRealGroup(null, "", rows.toArray(new String[0][]));
+            settle(5000);
+            check(String.join("", spoken()).equals(want[i]), "speaker " + i + ": " + spoken());
+        }
+        check(!diagLog().contains("鈴木") && !diagLog().contains("佐藤"), "speaker names not in diag");
+        // 一度に届いても同じ順で、続きには名前を付けない
+        freshService();
+        lineRealGroup(null, "", old);
+        settle(4000);
+        lineRealGroup(null, "", old, add[0], add[1], add[2], add[3]);
+        settle(20000);
+        check(String.join("", spoken()).equals(want[0] + want[1] + want[2] + want[3]), "speaker batch: " + spoken());
+    }
+
+    // v0.6.23: 名前が表示されない1対1のトークでは、名前を読まない
+    static void lineNoNameInPrivateTalk() throws Exception {
+        freshService();
+        lineScreen("山田さん", new String[][]{{"前からある発言です", "0"}});
+        settle(4000);
+        lineScreen("山田さん", new String[][]{{"前からある発言です", "0"}, {"新しい発言です", "0"}});
+        settle(5000);
+        check(String.join("", spoken()).equals("新しい発言です"), "private talk without name: " + spoken());
+    }
+
+    // v0.6.23: 入力欄の上の「名前:本文」は読まず、吹き出しを順番に読む
+    static void linePreviewBar() throws Exception {
+        freshService();
+        String[] old = {"佐藤", "前からある発言です"}, a = {"佐藤", "目まわた"},
+                b = {"鈴木", "親はなくても子は育つって言うゆ"};
+        lineRealGroup(null, "", old);
+        settle(4000);
+        for (String bar : new String[]{"鈴木:スタンプ", "鈴木: 親はなくても子は育つって言うゆ", "鈴木が写真を送信しました"}) {
+            lineRealGroup(bar, "", old);
+            settle(4000);
+            check(spoken().isEmpty(), "preview bar not read: " + bar + " " + spoken());
+        }
+        lineRealGroup("鈴木: 親はなくても子は育つって言うゆ", "", old, a);
+        settle(4000);
+        lineRealGroup(null, "", old, a, b);
+        settle(6000);
+        check(String.join("", spoken()).equals("佐藤、目まわた鈴木、親はなくても子は育つって言うゆ"),
+                "messages in order under the bar: " + spoken());
+    }
+
+    // v0.6.23: リアクション操作の説明文は読まず、短い発言の本文を読む
+    static void lineReactionLabel() throws Exception {
+        freshService();
+        String react = "リアクションのオプションを表示";
+        String[] old = {"佐藤", "前からある発言です"};
+        lineRealGroup(null, react, old);
+        settle(4000);
+        check(spoken().isEmpty(), "reaction baseline: " + spoken());
+        lineRealGroup(null, react, old, new String[]{"", "目まわた"}, new String[]{"", "リアクションありがとう"});
+        settle(8000);
+        String said = String.join("", spoken());
+        check(said.equals("佐藤、目まわたリアクションありがとう"), "reaction label not read: " + spoken());
+    }
+
+    // v0.6.23: 返事を読んでいる途中で一気にさかのぼっても、昔の同じような返事を
+    // 今の返事の続きとみなさない（向きが取れる、取れない、逆に届くの3通り）
+    static void museFlingBack() throws Exception {
+        String test = "これは長めの返事のテストなのだ。途中で細切れにならないかを見るのだ。";
+        String[] mail = {"おはようなのだ。過去24時間のサマリーなのだ。", "配送", "「ポーチセット」が一件、出荷されたのだ。届くのは明日の予定なのだ。",
+                "注文", "まねきやの注文が取り消しになったのだ。手続きは要らないのだ。", "セキュリティ通知", "該当なしなのだ。"};
+        for (int sign : new int[]{1, 0, -1}) {
+            freshService();
+            List<String> rows = new ArrayList<>();
+            for (int i = 0; i < 6; i++) {
+                rows.add("o長い文");
+                rows.add("a" + test);
+                rows.add("oテスト");
+                rows.add("aはい");
+                rows.add("oサマリー送って");
+                for (String m : mail) rows.add("a" + m);
+                rows.add("a昔の" + i + "回目のお知らせで、読まれてはいけない文なのだ。");
+            }
+            int n = rows.size();
+            museRows(rows, n - 5);
+            settle(4000);
+            AudioTrack.SPOKEN.clear();
+            museInput = "サマリー送って";
+            museRows(rows, n - 5);
+            settle(500);
+            museInput = null;
+            rows.add("oサマリー送って");
+            museRows(rows, n - 4);
+            settle(700);
+            String want = "";
+            for (String m : mail) {
+                rows.add("a" + m);
+                want += m;
+            }
+            rows.add("a今回だけのお知らせなのだ。");
+            want += "今回だけのお知らせなのだ。";
+            n = rows.size();
+            for (int from = n - 9; from <= n - 5; from++) {
+                museMove(rows, from, sign);
+                quick(400);
+            }
+            // 読んでいる途中で、重なりが残らないほど速くさかのぼり、戻る
+            for (int from = n - 6; from > 0; from -= 7) {
+                museMove(rows, from, -sign);
+                quick(250);
+            }
+            settle(3000);
+            for (int from = 3; from < n - 5; from += 7) {
+                museMove(rows, from, sign);
+                quick(250);
+            }
+            museMove(rows, n - 5, sign);
+            settle(60000);
+            String said = String.join("", spoken());
+            // いつも逆に届くアプリでは、向きがわかるまで読み漏らすことがある
+            check(sign < 0 ? !said.contains("昔の") && !said.contains("細切れ") : said.equals(want),
+                    "fling back reads only the new reply " + sign + ": " + spoken());
+        }
+    }
+
+    static String museInput;
+    static int museAt = 100_000;
+
+    static void museMove(List<String> rows, int from, int direction) {
+        if (direction != 0) {
+            AccessibilityEvent e = new AccessibilityEvent();
+            e.type = AccessibilityEvent.TYPE_VIEW_SCROLLED;
+            e.pkg = MUSE;
+            e.scrollY = museAt += direction * 100;
+            service.onAccessibilityEvent(e);
+            museSilent = true;
+        }
+        museRows(rows, from);
+        museSilent = false;
+    }
+
+    static boolean museSilent;
 
     public static void main(String[] args) throws Exception {
         callTest(15000);
@@ -1991,6 +2187,11 @@ public class ServiceTest {
         museLongReply();
         museFixedName();
         museJumpBack();
+        museFlingBack();
+        lineSpeakerNames();
+        lineNoNameInPrivateTalk();
+        linePreviewBar();
+        lineReactionLabel();
         System.out.println("ALL PASS (service)");
     }
 }

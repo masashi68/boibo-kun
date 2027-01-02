@@ -200,6 +200,7 @@ public class SelectionReadService extends AccessibilityService {
     private static final int DIAG_TALK_MAX_LINES = 5;
     private static final int DIAG_PLAY_MAX_LINES = 10;
     private static final String MUSE_HIDDEN_LABEL = " 画面外";
+    private static final String MUSE_SCROLL_LABEL = " スクロール";
     private static final int DIAG_SKIP_MAX_LINES = 6;
     // LINEトーク表示直後の既読登録は、段階表示が落ち着くまで続ける。
     // 未知ブロックが出なくなって2秒、最長6秒。開いて約2秒以内に
@@ -330,6 +331,7 @@ public class SelectionReadService extends AccessibilityService {
         boolean media;    // LINEメディアのラベル（本文への連結対象外）
         long chainId;     // 同じブロックの続き（差分）を束ねるID（0=単独）
         int chainIndex;   // チェーン内の断片順（届いた順）
+        String speaker = ""; // LINEグループの発言者名（わからなければ空）
         int orderTop;     // 並び順に使うY（続きは元ブロックのYを引き継ぐ）
         // 再生開始診断の遅れ内訳用。
         long orderWaitMs;       // バッチ収集・上の安定確認待ちで待った時間
@@ -373,6 +375,7 @@ public class SelectionReadService extends AccessibilityService {
         long chainId;
         int chainIndex;
         int orderTop;
+        String speaker = ""; // LINEグループの発言者名
     }
     // 同一バッチとみなす初出時刻の幅。LINEの未読はトーク表示時に
     // まとめて現れるが、描画・安定確認の都合で検出が数百ms〜秒単位で
@@ -534,6 +537,7 @@ public class SelectionReadService extends AccessibilityService {
     private final LinkedHashMap<String, PendingBlock> pendingBlocks = new LinkedHashMap<>();
     // 候補ブロックとその画面上の位置・送信者ヒント（自分の発言の除外判定用）
     private static final class BlockInfo {
+        String speaker = ""; // LINEグループの発言者名（わからなければ空）
         String text;
         boolean museShort;     // Museの20字未満
         String museCtx = "";   // 直上の文（同じ短文の別発言を見分ける）
@@ -650,6 +654,8 @@ public class SelectionReadService extends AccessibilityService {
     }
     /** 送信を確認できた1回分のやりとり。 */
     private static final class MuseTurn {
+        // この回の文と、そのすぐ上の文（上が一つに決まらなければ空文字）
+        final java.util.HashMap<String, String> before = new java.util.HashMap<>();
         long id;
         String own;
         String above = "";  // 自分の発言のすぐ上の文
@@ -663,6 +669,12 @@ public class SelectionReadService extends AccessibilityService {
     private MuseItem museBottom;    // 会話の一番下の文
     private boolean museBack = false; // さかのぼって見ている間か
     private long museBackAtMs = 0;
+    private String museBottomUp = "";    // そのすぐ上の文
+    private String museBottomUpper = ""; // さらに上の文
+    private static final long MUSE_FLOW_MS = 1000;
+    private int museFlow = 0;       // 画面が実際に動いた向き（1=下へ、-1=上へ）
+    private long museFlowAtMs = 0;
+    private int museDirTrust = 0;   // 知らせの向きが実際と合っていた回数（逆なら減る）
     // 画面が動いても同じ位置に残る短い文字（画面上部の名前等）
     private final java.util.HashSet<String> museFixed = new java.util.HashSet<>();
     private Rect museFrameNow;      // 収集中の返事の枠
@@ -697,6 +709,20 @@ public class SelectionReadService extends AccessibilityService {
     // から外す。説明文の形は想定で実機未確認のため、外したときは
     // 名前自体を残さず文字数だけ診断に1回残す。上限500件・古い順削除。
     private final LinkedHashSet<String> lineSenderNames = new LinkedHashSet<>();
+    // 今の画面に出ている発言者名とその上端Y（名前を読むため）
+    private static final class LineName {
+        final String name;
+        final int top;
+        LineName(String name, int top) {
+            this.name = name;
+            this.top = top;
+        }
+    }
+    private final ArrayList<LineName> lineNamesNow = new ArrayList<>();
+    private String lineSpokenName = ""; // 直前に読んだ発言の発言者
+    private long lineSpokenAtMs = 0;
+    // 同じ人の発言が続いても、これだけ間が空いたら名前を読み直す
+    private static final long LINE_NAME_AGAIN_MS = 3 * 60_000;
     private final LinkedHashSet<String> lineSenderNameDiagSeen =
             new LinkedHashSet<>();
     // LINE入力欄（isEditable）の上端Y。毎スキャン -1 に初期化し、
@@ -890,6 +916,7 @@ public class SelectionReadService extends AccessibilityService {
                 }
                 autoPlaybackDiagBlock = null;
                 pendingAutoQueue.add(0, focusWaiting);
+                lineSpokenName = ""; // 読み直すときは名前から読む
                 currentAutoBlock = null;
                 focusRetryCount++;
                 long delay = focusRetryDelayMs(focusRetryCount);
@@ -1233,7 +1260,9 @@ public class SelectionReadService extends AccessibilityService {
                 + "ms 合成" + synthMs
                 + "ms 順序待ち" + block.orderWaitMs + "ms "
                 + block.text.length() + "字"
-                + (block.boundsLabel.endsWith(MUSE_HIDDEN_LABEL) ? MUSE_HIDDEN_LABEL : "");
+                + (block.boundsLabel.contains(MUSE_HIDDEN_LABEL) ? MUSE_HIDDEN_LABEL : "")
+                + (block.boundsLabel.contains(MUSE_SCROLL_LABEL) ? block.boundsLabel
+                        .substring(block.boundsLabel.indexOf(MUSE_SCROLL_LABEL)) : "");
         android.content.SharedPreferences prefs =
                 getSharedPreferences(DIAG_PREFS, MODE_PRIVATE);
         String old = prefs.getString(DIAG_PLAY_LOG_KEY, "");
@@ -1433,7 +1462,7 @@ public class SelectionReadService extends AccessibilityService {
                 pendingAutoQueue.remove(0);
                 currentAutoBlock = head;
                 finalizeQueuedWaits(head, now);
-                startAutoRead(head.text);
+                startAutoRead(head);
                 prefetchNextAuto();
             } else {
                 tryStartQueuedAutoRead();
@@ -1613,7 +1642,8 @@ public class SelectionReadService extends AccessibilityService {
                 // 送信者名表示と入力欄より下のボタン名等は、包含除去や
                 // 既読判定より前の段階で発言候補から外す。名前を文脈
                 // （直上の発言）や既出記録に入れないためでもある。
-                filterLineSenderNamesAndInputArea(blocks, pkg, periodic);
+                filterLineSenderNamesAndInputArea(blocks, pkg, periodic,
+                        screenWidth, screenHeight);
             }
             for (String label : lineButtonExcludedThisScan) {
                 if (lineButtonDiagSeen.add(label)) {
@@ -1643,6 +1673,7 @@ public class SelectionReadService extends AccessibilityService {
             }
             if (!isLine) filterMuseInputHint(blocks, pkg, periodic, screenHeight);
             List<BlockInfo> kept = dropContained(blocks, isLine);
+            if (isLine) setLineSpeakers(kept, screenWidth);
             java.util.HashMap<String, Integer> museShortCount = new java.util.HashMap<>();
             if (!isLine) {
                 String above = "";
@@ -2423,7 +2454,15 @@ public class SelectionReadService extends AccessibilityService {
                     rb.top = pb.top;
                     rb.firstSeenMs = pb.firstSeenMs;
                     rb.boundsLabel = boundsLabel(info, screenWidth);
+                    rb.speaker = info.speaker;
                     if (info.museHidden) rb.boundsLabel += MUSE_HIDDEN_LABEL;
+                    if (!isLine && lastScrollAtMs > 0 && now - lastScrollAtMs <= 5000) {
+                        // さかのぼりで誤って読んだときに、原因を見分けるため
+                        rb.boundsLabel += MUSE_SCROLL_LABEL + (now - lastScrollAtMs)
+                                + "ms前 Y" + lastScrollY + " 番号" + lastScrollFromIndex
+                                + "-" + lastScrollToIndex + " 向き" + lastScrollDirection
+                                + "/" + museFlow + " 一致" + museDirTrust;
+                    }
                     ready.add(rb);
                     if (!partial) {
                         markSeen(hash);
@@ -2511,6 +2550,7 @@ public class SelectionReadService extends AccessibilityService {
                     d.kind = rb.kind;
                     d.top = rb.top;
                     d.boundsLabel = rb.boundsLabel;
+                    d.speaker = rb.speaker;
                     // 4000字超の差分はキュー投入時に分割され、分割片が
                     // chainIndex を連番で使う。次の続きの番号が分割片と
                     // 重ならないよう、分割した数だけ nextIndex を進める。
@@ -2577,6 +2617,7 @@ public class SelectionReadService extends AccessibilityService {
                 qb.chainId = rb.chainId;
                 qb.chainIndex = rb.chainIndex;
                 qb.orderTop = rb.orderTop;
+                qb.speaker = rb.speaker;
                 merged += enqueueQueued(qb, pkg, diagKind);
             }
             if (merged > 0) {
@@ -3310,6 +3351,7 @@ public class SelectionReadService extends AccessibilityService {
                 item.chainId = qb.chainId;
                 item.chainIndex = qb.chainIndex + i;
                 item.orderTop = qb.orderTop;
+                item.speaker = qb.speaker;
             }
             item.text = chunks.get(i);
             if (pendingAutoQueue.size() >= AUTO_QUEUE_MAX && !item.media
@@ -3402,7 +3444,7 @@ public class SelectionReadService extends AccessibilityService {
         pendingAutoQueue.remove(0);
         currentAutoBlock = head;
         finalizeQueuedWaits(head, now);
-        startAutoRead(head.text);
+        startAutoRead(head);
         prefetchNextAuto();
     }
 
@@ -3413,7 +3455,8 @@ public class SelectionReadService extends AccessibilityService {
      */
     private void prefetchNextAuto() {
         if (player != null && player.isPlaying() && !pendingAutoQueue.isEmpty()) {
-            player.prefetch(pendingAutoQueue.get(0).text);
+            String name = currentAutoBlock != null ? currentAutoBlock.speaker : "";
+            player.prefetch(withSpeaker(pendingAutoQueue.get(0), name));
         }
     }
 
@@ -3432,7 +3475,18 @@ public class SelectionReadService extends AccessibilityService {
                 - head.orderWaitMs - head.focusWaitMs);
     }
 
-    private void startAutoRead(String text) {
+    /** 発言者が変わったときだけ、本文の前に名前を付ける。 */
+    private static String withSpeaker(QueuedBlock q, String before) {
+        return q.speaker.isEmpty() || q.speaker.equals(before) ? q.text
+                : q.speaker + "、" + q.text;
+    }
+
+    private void startAutoRead(QueuedBlock head) {
+        long spokenAt = nowMs();
+        String text = withSpeaker(head,
+                spokenAt - lineSpokenAtMs <= LINE_NAME_AGAIN_MS ? lineSpokenName : "");
+        lineSpokenName = head.speaker;
+        lineSpokenAtMs = spokenAt;
         autoPlaybackDiagBlock = currentAutoBlock;
         // 再生想定時間: 1文字あたり約300msを速度%で割った値+余裕。
         // これを超えて再生中フラグが張り付いたらウォッチドッグが解除する。
@@ -3517,6 +3571,12 @@ public class SelectionReadService extends AccessibilityService {
             String text = flatten(node.getText());
             String desc = flatten(node.getContentDescription());
             if (isLine) learnLineSenderName(desc);
+            if (isLine && isLineReactionLabel(desc)) {
+                // リアクションのボタンの説明文。短い発言の吹き出しに付いて
+                // いると、発言より長いので、そちらを読んでしまう
+                lineButtonExcludedThisScan.add(desc);
+                desc = "";
+            }
             String best = desc.length() > text.length() ? desc : text;
             // LINEの画面下部ボタン（「カメラ」「音声メッセージ」等）は
             // 説明文だけのボタンで、未読区切りより下にあると発言として
@@ -3899,11 +3959,24 @@ public class SelectionReadService extends AccessibilityService {
         }
         // 会話の文が見えていない画面（読み込み中等）では、前回の記憶を残す
         if (anchors == 0) return;
-        // 最後のスクロールで向きがわからなければ、前の向きは使わない
+        // 最後のスクロールで向きがわからなければ、続けて届いた直前の知らせの
+        // 向きを使う（間が空いていれば使わない）
         int dir = now - lastScrollAtMs <= MUSE_SEND_WINDOW_MS
-                && lastScrollDirAtMs == lastScrollAtMs ? lastScrollDirection : 0;
+                && lastScrollAtMs - lastScrollDirAtMs <= 300 ? lastScrollDirection : 0;
+        // スクロールの知らせの向きは、取れないことも、長い返事をまたぐと逆に
+        // なることもある。取れないときは、直前に画面が実際に動いた向きを使う
+        // （下へ動いていたのは、すぐに切り返すことがあるので、ごく直前だけ）
+        int told = lastScrollAtMs >= museItemsAtMs ? dir : 0;
+        if (museDirTrust <= -3) dir = -dir; // いつも逆に届くアプリ
+        int flow = lastScrollAtMs >= museFlowAtMs && now - museFlowAtMs
+                <= (museFlow < 0 ? MUSE_FLOW_MS : MUSE_FLOW_MS / 4) ? museFlow : 0;
+        if (dir == 0) dir = flow;
         int moved = lastScrollAtMs >= museItemsAtMs ? dir : 0;
         int[] plain = alignMuse(cur, prev, dir < 0, null), at = plain;
+        int shift = told == 0 ? 0 : museShift(cur, plain, prev);
+        if (shift != 0) {
+            museDirTrust = Math.max(-10, Math.min(10, museDirTrust + (shift * told < 0 ? 1 : -1)));
+        }
         boolean fits = museAligned(cur, at, prev, moved, false);
         // 前と同じ文の多い返事では、昔の返事と一致してしまうことがある。
         // 前回の下のほうの文から順に、それが動いた分だけ全体が動いたと
@@ -3969,9 +4042,42 @@ public class SelectionReadService extends AccessibilityService {
                     || (c.own ? c.sure && now - c.newAt <= MUSE_SENT_KEEP_MS
                             : c.text.length() >= 10);
         }
+        if (first >= 0 && dir <= 0 && (!firm && dir < 0 || museOrderDiffers(cur, first))) {
+            // さかのぼっていて、「該当なし」のような短い文しか重ならないか、
+            // 上に続く文が前に見た並びと違えば、昔の返事にある同じ文
+            java.util.Arrays.fill(at, -1);
+            java.util.Arrays.fill(hit, false);
+            first = last = -1;
+            for (MuseItem c : cur) {
+                c.turn = c.upTurn = c.newAt = 0;
+                c.seenAt = now;
+                c.attached = c.sure = false;
+            }
+        }
+        boolean sending = now - museSendAtMs <= MUSE_SEND_WINDOW_MS;
+        if (first >= 0) {
+            int a = museMoved(cur.get(first), prev.get(at[first]));
+            int z = museMoved(cur.get(last), prev.get(at[last]));
+            int real = a > 30 && z > 30 ? -1 : a < -30 && z < -30 ? 1 : 0;
+            if (real != 0) {
+                museFlow = real;
+                museFlowAtMs = now;
+            }
+        } else if (flow < 0 && !sending) {
+            dir = -1;
+            museFlowAtMs = now;
+        } else if (dir == 0 && !sending && !prev.isEmpty()
+                && lastScrollAtMs >= museItemsAtMs) {
+            dir = -1; // 手がかりが無ければ、さかのぼったとみなす
+        }
         setMuseKeys(cur, at, prev, dir);
         markMuseGone(cur, at, prev, first, last, now);
         MuseTurn newest = museTurns.peekFirst();
+        // さかのぼって、前回と重ならないほど飛んだか。同じ文が何度も出てくる
+        // 会話では、文だけで今の返事の続きと見分けられないので、回を付けない
+        boolean lost = first < 0 && !prev.isEmpty()
+                && (dir < 0 || (museBack && now - museBackAtMs <= 10 * 60_000))
+                && !sending;
         long tail = 0; // 前回の画面の一番下の回
         for (MuseItem p : prev) if (!p.ui) tail = p.turn;
 
@@ -4010,7 +4116,7 @@ public class SelectionReadService extends AccessibilityService {
                     if (chain.turn == 0 && chain.firstSeenMs >= c.newAt) chain.turn = t.id;
                 }
             }
-            if (c.turn == 0 && down != null && !down.own) {
+            if (c.turn == 0 && down != null && !down.own && !lost) {
                 for (MuseTurn t : museTurns) {
                     if (!c.text.equals(t.own)) continue;
                     // 同じ文の別の発言と取り違えないよう、すぐ下の返事の回か、
@@ -4044,7 +4150,7 @@ public class SelectionReadService extends AccessibilityService {
                 c.turn = lead;
             }
         }
-        labelMuseAbove(cur, hit, first, tail, dir, now);
+        if (!lost) labelMuseAbove(cur, hit, first, tail, dir, now);
         int known = trackMuseBottom(cur, hit, prev, at, first, dir, now);
 
         for (int i = 0; i < n; i++) {
@@ -4079,7 +4185,8 @@ public class SelectionReadService extends AccessibilityService {
             c.base = hashTextOf(b);
             c.ctx = b.museCtx;
             if (!hit[i] && up == null && b.museShort && !b.museAfterOwn
-                    && (dir < 0 || (first >= 0 && i < first))) {
+                    && (dir < 0 || (first >= 0 && i < first)
+                            || (first < 0 && t != null && t.texts.contains(c.text)))) {
                 b.museCut = true; // 直上の文が画面の外で、前に読んだ文か判断できない
             }
             c.cut = b.museCut;
@@ -4090,6 +4197,10 @@ public class SelectionReadService extends AccessibilityService {
             b.hashText = b.museBase + "\n#" + t.id;
             if (hit[i]) t.texts.remove(prev.get(at[i]).text);
             t.texts.add(c.text);
+            if (up != null && !c.ui) {
+                String same = t.before.putIfAbsent(c.text, up.text);
+                if (same != null && !museGrown(same, up.text)) t.before.put(c.text, "");
+            }
         }
         museItems = cur;
         museItemsAtMs = now;
@@ -4182,7 +4293,8 @@ public class SelectionReadService extends AccessibilityService {
             lowest = i;
             if (museBottom != null && (c.key == museBottom.key && hit[i]
                     || (c.own == museBottom.own && c.text.length() >= 10
-                            && c.turn == museBottom.turn && museGrown(museBottom.text, c.text)))) {
+                            && c.turn == museBottom.turn && museGrown(museBottom.text, c.text))
+                    || (museBack && museSameSpot(cur, i)))) {
                 known = i;
             }
         }
@@ -4191,17 +4303,71 @@ public class SelectionReadService extends AccessibilityService {
             back = first >= 0 ? museMoved(cur.get(first), prev.get(at[first])) > 0 : dir < 0;
             museBack = back;
             museBackAtMs = now;
-            if (!back) museBottom = cur.get(lowest);
+            if (!back) setMuseBottom(cur, lowest);
             return back && dir < 0 && first < 0 ? lowest : -1;
         }
         MuseTurn newest = museTurns.peekFirst(); // さかのぼった後に送信したか
         boolean sent = newest != null && newest.id > museBackAtMs
                 && cur.get(lowest).turn == newest.id;
         boolean atEnd = lastScrollAtBottom && now - lastScrollAtMs <= MUSE_SEND_WINDOW_MS && dir >= 0;
+        if (known < 0 && back && lastScrollAtMs < museItemsAtMs && first >= 0) {
+            // スクロールしていないのに、見えていた文の下に増えた文は新しい
+            int end = lowest;
+            while (end >= 0 && (!hit[end] || cur.get(end).ui)) end--;
+            if (end >= 0 && end < lowest && museNear(prev, at[end], 1) == null
+                    && Math.abs(museMoved(cur.get(end), prev.get(at[end]))) <= 30) known = end;
+        }
         if (known < 0 && back && !sent && !atEnd) return lowest;
         museBack = false;
-        museBottom = cur.get(lowest);
+        setMuseBottom(cur, lowest);
         return back ? known : -1;
+    }
+
+    private void setMuseBottom(List<MuseItem> cur, int i) {
+        museBottom = cur.get(i);
+        MuseItem up = museNear(cur, i, -1);
+        MuseItem upper = up == null ? null : museNear(cur, cur.indexOf(up), -1);
+        museBottomUp = up == null ? "" : up.text;
+        museBottomUpper = upper == null ? "" : upper.text;
+    }
+
+    /** 画面が動いた量。2つ以上の文が同じだけ動いたときだけわかる（0=不明）。 */
+    private static int museShift(List<MuseItem> cur, int[] at, List<MuseItem> prev) {
+        int shift = 0, count = 0;
+        for (int i = 0; i < cur.size(); i++) {
+            if (at[i] < 0 || cur.get(i).ui) continue;
+            int m = cur.get(i).top - prev.get(at[i]).top;
+            if (cur.get(i).bottom - prev.get(at[i]).bottom != m) continue; // 端で切れている
+            if (count++ > 0 && Math.abs(m - shift) > 4) return 0;
+            shift = m;
+        }
+        return count >= 2 && Math.abs(shift) > 30 ? shift : 0;
+    }
+
+    /** i番目の文から上へたどり、同じ回で前に見た並びと食い違うか。 */
+    private boolean museOrderDiffers(List<MuseItem> cur, int i) {
+        MuseTurn t = museTurn(cur.get(i).turn);
+        while (t != null && !cur.get(i).own) {
+            String want = t.before.get(cur.get(i).text);
+            MuseItem up = museNear(cur, i, -1);
+            if (want == null || want.isEmpty() || up == null) return false;
+            if (!museGrown(want, up.text) && !museGrown(up.text, want)) return true;
+            i = cur.indexOf(up);
+        }
+        return false;
+    }
+
+    /** 前に一番下だった文の場所へ戻ったか。上の2つの文も確かめる。 */
+    private boolean museSameSpot(List<MuseItem> cur, int i) {
+        MuseItem c = cur.get(i), up = museNear(cur, i, -1);
+        // 送信していないのに下に自分の発言があれば、昔の同じ返事
+        for (int k = i + 1; k < cur.size(); k++) if (cur.get(k).own) return false;
+        if (c.own != museBottom.own || up == null || !up.text.equals(museBottomUp)
+                || !museGrown(museBottom.text, c.text)) return false;
+        if (c.text.length() >= 10 || up.text.length() >= 20) return true;
+        MuseItem upper = museNear(cur, cur.indexOf(up), -1);
+        return upper != null && upper.text.equals(museBottomUpper)
+                && c.text.length() + up.text.length() + upper.text.length() >= 10;
     }
 
     private MuseTurn museTurn(long id) {
@@ -4480,14 +4646,28 @@ public class SelectionReadService extends AccessibilityService {
      */
     private void filterLineSenderNamesAndInputArea(
             LinkedHashMap<String, BlockInfo> blocks,
-            String pkg, boolean periodic) {
+            String pkg, boolean periodic, int screenWidth, int screenHeight) {
+        lineNamesNow.clear();
         Iterator<Map.Entry<String, BlockInfo>> it =
                 blocks.entrySet().iterator();
         while (it.hasNext()) {
             BlockInfo b = it.next().getValue();
-            if (b.mediaLabel == null
-                    && lineSenderNames.contains(b.text.trim())) {
+            if (isLinePreviewBar(b, screenWidth, screenHeight)) {
                 it.remove();
+                if (lineButtonDiagSeen.add("新着の帯")) {
+                    diag(pkg, periodic ? "periodic" : "scan",
+                            "入力欄の上の新着表示として除外", null);
+                }
+                continue;
+            }
+            boolean label = isLineNameLabel(b, screenWidth, screenHeight);
+            if (b.mediaLabel == null
+                    && (label || lineSenderNames.contains(b.text.trim()))) {
+                it.remove();
+                // 返信の引用の中にある名前は、発言者ではない
+                if (b.bounds != null && b.bounds.left < screenWidth * 0.16f) {
+                    lineNamesNow.add(new LineName(b.text.trim(), b.bounds.top));
+                }
                 String diagKey = hashOf(b.text.trim());
                 if (lineSenderNameDiagSeen.add(diagKey)) {
                     while (lineSenderNameDiagSeen.size() > 500) {
@@ -4507,6 +4687,61 @@ public class SelectionReadService extends AccessibilityService {
                 it.remove();
             }
         }
+    }
+
+    /**
+     * 上を見ている間に新着があると入力欄のすぐ上に出る、「名前:本文」の
+     * 1行表示か。一番新しい発言の予告なので、読むと順番が崩れる。発言の
+     * 吹き出しはアイコンの分だけ右にあるので、左端の位置で見分ける。
+     */
+    private boolean isLinePreviewBar(BlockInfo b, int screenWidth, int screenHeight) {
+        return lineInputTop > 0 && b.mediaLabel == null && b.bounds != null
+                && !b.plainText.isEmpty()
+                && b.bounds.left < screenWidth * 0.09f
+                && b.bounds.bottom <= lineInputTop + screenHeight * 0.01f
+                && b.bounds.bottom >= lineInputTop - screenHeight * 0.08f
+                && b.bounds.height() <= screenHeight * 0.07f;
+    }
+
+    /**
+     * グループの吹き出しの上に出る発言者名か。実機では名前の左端が画面幅の
+     * 0.11、本文は0.14以上にあり、名前は本文より文字が小さい。
+     */
+    private static boolean isLineNameLabel(BlockInfo b, int screenWidth, int screenHeight) {
+        return b.mediaLabel == null && b.bounds != null && !b.plainText.isEmpty()
+                && b.text.length() <= 40
+                && b.bounds.left >= screenWidth * 0.09f
+                && b.bounds.left < screenWidth * 0.128f
+                && b.bounds.height() <= screenHeight * 0.025f;
+    }
+
+    /**
+     * 各発言に発言者名を付ける。名前は同じ人の続く発言の一番上にだけ出る
+     * ので、すぐ上の名前を引き継ぐ。自分の発言をはさんだら引き継がない。
+     */
+    private void setLineSpeakers(List<BlockInfo> kept, int screenWidth) {
+        if (lineNamesNow.isEmpty()) return;
+        for (BlockInfo b : kept) {
+            if (b.bounds == null || isOwnMessage(b, screenWidth, KIND_LINE)) continue;
+            LineName near = null;
+            for (LineName n : lineNamesNow) {
+                if (n.top <= b.bounds.top && (near == null || n.top > near.top)) near = n;
+            }
+            if (near == null) continue;
+            boolean own = false;
+            for (BlockInfo o : kept) {
+                own |= o.bounds != null && o.bounds.top > near.top
+                        && o.bounds.top < b.bounds.top
+                        && isOwnMessage(o, screenWidth, KIND_LINE);
+            }
+            if (!own) b.speaker = speakableName(near.name);
+        }
+    }
+
+    /** 名前から絵文字や記号を除き、読める形にする。 */
+    static String speakableName(String name) {
+        String s = name.replaceAll("[^\\p{L}\\p{N}ー々〆 ]", " ").replaceAll(" +", " ").trim();
+        return s.length() > 20 ? s.substring(0, 20) : s;
     }
 
     /** LINEの発言らしいブロックか（末尾・過去閲覧の判定用。UI文言除く）。 */
@@ -5095,10 +5330,16 @@ public class SelectionReadService extends AccessibilityService {
         }
     }
 
+    /** 「リアクションのオプションを表示」のような、リアクション操作の説明文か。 */
+    static boolean isLineReactionLabel(String s) {
+        return s.trim().matches("リアクション((の|を).{1,20}|する|ボタン)?");
+    }
+
     /** LINEのUI文言らしいブロックなら除外理由を返す。 */
     private static String lineUiReason(String block) {
         String t = block.trim();
         if (t.isEmpty()) return "空";
+        if (t.startsWith("リアクションのオプション")) return "LINEリアクション操作";
         // 既読・時刻・日付区切り
         if (t.matches("既読(\\s*[0-9]+)?")) return "LINE既読表示";
         if (t.matches("(午前|午後)?\\s*[0-9]{1,2}:[0-9]{2}")) return "LINE時刻";
