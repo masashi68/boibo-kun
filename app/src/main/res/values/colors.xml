@@ -1,4 +1,21 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <color name="ic_launcher_background">#D8FED8</color>
+
+    <!-- 画面の色（昼）。文字と背景の明るさの比は 4.5:1 以上にする -->
+    <color name="page">#F2F5F0</color>
+    <color name="card">#FFFFFF</color>
+    <color name="ink">#1A1D19</color>
+    <color name="ink_sub">#50564D</color>
+    <color name="line">#DADFD6</color>
+    <color name="accent">#1F6F2E</color>
+    <color name="on_accent">#FFFFFF</color>
+    <color name="soft">#E3EDE0</color>
+    <color name="press">#331F6F2E</color>
+    <color name="ok_bg">#D9F0D8</color>
+    <color name="ok_ink">#12491D</color>
+    <color name="idle_bg">#E4E8E1</color>
+    <color name="idle_ink">#2B302A</color>
+    <color name="warn_bg">#FFE0DB</color>
+    <color name="warn_ink">#8A1A10</color>
 </resources>

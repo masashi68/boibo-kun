@@ -872,6 +872,7 @@ public class SelectionReadService extends AccessibilityService {
         cancelServiceOffNotification(this);
         StatusWidgetProvider.refresh(this);
         windowManager = (WindowManager) getSystemService(WINDOW_SERVICE);
+        connected = this;
         showIndicator();
         player = new TextPlayer(this, new TextPlayer.Listener() {
             @Override
@@ -5903,13 +5904,27 @@ public class SelectionReadService extends AccessibilityService {
     // タップでメイン画面を開く。既存の「読む/止める」ボタン（右端）と
     // 干渉しないよう初期位置は左端に置く。
 
+    /** このアプリの設定画面が見えている間は、操作の邪魔になるので丸を出さない。 */
+    private static boolean ownScreenShown = false;
+    private static SelectionReadService connected;
+
+    static void setOwnScreenShown(boolean shown) {
+        ownScreenShown = shown;
+        if (connected == null) return;
+        if (shown) {
+            connected.hideIndicator();
+        } else {
+            connected.showIndicator();
+        }
+    }
+
     private boolean isIndicatorEnabled() {
         return getSharedPreferences(AUTO_PREFS, MODE_PRIVATE)
                 .getBoolean(INDICATOR_KEY, true);
     }
 
     private void showIndicator() {
-        if (!isIndicatorEnabled() || windowManager == null) return;
+        if (ownScreenShown || !isIndicatorEnabled() || windowManager == null) return;
         if (indicator != null) {
             updateIndicator();
             return;
@@ -6149,6 +6164,7 @@ public class SelectionReadService extends AccessibilityService {
         handler.removeCallbacks(autoScanRunnable);
         if (player != null) player.shutdown();
         hideButton();
+        if (connected == this) connected = null;
         hideIndicator();
         StatusWidgetProvider.refresh(this);
         return super.onUnbind(intent);
@@ -6160,6 +6176,7 @@ public class SelectionReadService extends AccessibilityService {
         if (isAutoEnabled() && !isServiceEnabled(this)) {
             notifyServiceOff(this);
         }
+        if (connected == this) connected = null;
         hideIndicator();
         StatusWidgetProvider.refresh(this);
         super.onDestroy();

@@ -6,7 +6,8 @@ TextPlayer は Android スタブと一緒に実コードをコンパイルして
 試聴切り替え・フォーカス失敗を実際に動かす。さらに
 SelectionReadService 本体を Android スタブ＋仮想時計
 （tests/service/）で動かし、キュー・ウォッチドッグ・LINE判定の
-実経路を通すシナリオテストを実行する。
+実経路を通すシナリオテストを実行する。画面（tests/ui/）は、状態の
+言葉とキャラ検索のほか、画面の登録漏れと版の番号の食い違いを調べる。
 使い方: python3 tests/run-tests.py
 """
 import re, subprocess, sys, tempfile, os, shutil, glob
@@ -610,6 +611,27 @@ public class PlayerTest {
 """,
 }
 
+# ---- 画面: 登録漏れ・版の番号（どちらのビルド方法でも同じ版になること） ----
+def read(rel):
+    return open(os.path.join(ROOT, rel), encoding="utf-8").read()
+
+JAVA_DIR = "app/src/main/java/jp/boibokun/tts"
+manifest = read("app/src/main/AndroidManifest.xml")
+for path in sorted(glob.glob(os.path.join(ROOT, JAVA_DIR, "*Activity.java"))):
+    name = os.path.basename(path)[:-5]
+    if "abstract class" in open(path, encoding="utf-8").read():
+        continue
+    assert f'android:name=".{name}"' in manifest, f"not in manifest: {name}"
+gradle = read("app/build.gradle")
+version = (re.search(r"versionCode (\d+)", gradle).group(1),
+           re.search(r"versionName '([^']+)'", gradle).group(1))
+manual = re.search(r"--version-code (\d+) --version-name (\S+)",
+                   read("build-manual.sh")).groups()
+assert version == manual, f"version differs: build.gradle {version} / build-manual.sh {manual}"
+assert f"### {version[1]} (versionCode {version[0]})" in read("README.md"), \
+    f"README has no entry for {version}"
+print("PASS screens registered, version", version)
+
 with tempfile.TemporaryDirectory() as d:
     open(os.path.join(d, "T.java"), "w").write(harness)
     subprocess.run([JAVAC, "-encoding", "UTF-8", "T.java"], cwd=d, check=True)
@@ -644,4 +666,15 @@ with tempfile.TemporaryDirectory() as d:
                 sources.append(os.path.relpath(os.path.join(root, f), sd))
     subprocess.run([JAVAC, "-encoding", "UTF-8"] + sources, cwd=sd, check=True)
     subprocess.run([JAVA, "jp.boibokun.tts.ServiceTest"], cwd=sd, check=True)
+
+    # ---- 画面の言葉とキャラ検索 ----
+    ud = os.path.join(d, "ui")
+    shutil.copytree(os.path.join(ROOT, "tests", "ui"), ud)
+    for name in ["HomeState.java", "VoiceSearch.java", "VoiceCatalog.java"]:
+        shutil.copy(os.path.join(ROOT, JAVA_DIR, name),
+                    os.path.join(ud, "jp/boibokun/tts", name))
+    sources = [os.path.relpath(p, ud) for p in
+               glob.glob(os.path.join(ud, "**", "*.java"), recursive=True)]
+    subprocess.run([JAVAC, "-encoding", "UTF-8"] + sources, cwd=ud, check=True)
+    subprocess.run([JAVA, "jp.boibokun.tts.UiTest"], cwd=ud, check=True)
 print("ALL TESTS PASS")

@@ -3,6 +3,8 @@ package jp.boibokun.tts;
 import android.app.Activity;
 import android.content.Intent;
 import android.os.Bundle;
+import android.view.View;
+import android.view.ViewGroup;
 import android.widget.Button;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
@@ -10,12 +12,14 @@ import android.widget.TextView;
 
 /**
  * ブラウザ等のテキスト選択メニュー（PROCESS_TEXT）と共有メニュー（SEND）から
- * テキストを受け取り、選択中の声で読み上げる画面。完了で自動的に閉じる。
+ * テキストを受け取り、選択中の声で読み上げる画面。読み終わると自動で閉じ、
+ * 失敗したときは理由を見せたまま閉じない。
  * 再生自体は TextPlayer（常駐読み上げと共通）。
  */
 public class ReadTextActivity extends Activity {
     private TextView statusView;
     private TextPlayer player;
+    private Button stopButton;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -26,30 +30,24 @@ public class ReadTextActivity extends Activity {
             return;
         }
 
-        LinearLayout root = new LinearLayout(this);
-        root.setOrientation(LinearLayout.VERTICAL);
-        int pad = (int) (16 * getResources().getDisplayMetrics().density);
-        root.setPadding(pad, pad, pad, pad);
+        LinearLayout root = Ui.column(this);
+        root.addView(Ui.header(this, "読み上げ", false));
+        statusView = Ui.text(root, "声を準備しています…");
+        statusView.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
 
-        statusView = new TextView(this);
-        statusView.setText("読み上げ中…");
-        statusView.setTextSize(18);
-        root.addView(statusView);
+        LinearLayout body = Ui.column(this);
+        Ui.text(body, text);
+        ScrollView scroll = new ScrollView(this);
+        scroll.addView(body, Ui.matchWrap());
+        root.addView(scroll, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
-        Button stopButton = new Button(this);
-        stopButton.setText("停止");
-        stopButton.setOnClickListener(v -> {
+        // 長い文でも押せるよう、止めるボタンはいつも画面の下に置く
+        stopButton = Ui.primary(root, "止める", () -> {
             if (player != null) player.stop();
             finish();
         });
-        root.addView(stopButton);
-
-        TextView bodyView = new TextView(this);
-        bodyView.setText(text);
-        ScrollView scroll = new ScrollView(this);
-        scroll.addView(bodyView);
-        root.addView(scroll);
-        setContentView(root);
+        Ui.show(this, root);
 
         player = new TextPlayer(this, new TextPlayer.Listener() {
             @Override
@@ -61,12 +59,12 @@ public class ReadTextActivity extends Activity {
             @Override
             public void onDone(Exception error) {
                 if (error != null) {
-                    runOnUiThread(() -> statusView.setText(
-                            "読み上げに失敗しました: " + error.getMessage()));
-                    new Thread(() -> {
-                        try { Thread.sleep(1500); } catch (InterruptedException ignored) { }
-                        if (!isFinishing()) runOnUiThread(ReadTextActivity.this::finish);
-                    }).start();
+                    // 理由を読めるよう、失敗したときは自動で閉じない
+                    runOnUiThread(() -> {
+                        statusView.setText("読み上げに失敗しました: " + error.getMessage());
+                        statusView.setTextColor(getColor(R.color.warn_ink));
+                        stopButton.setText("閉じる");
+                    });
                 } else if (!isFinishing()) {
                     runOnUiThread(ReadTextActivity.this::finish);
                 }

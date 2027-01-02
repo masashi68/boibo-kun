@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 画面の色（夜・ダークモード） -->
+    <color name="page">#111410</color>
+    <color name="card">#1D211C</color>
+    <color name="ink">#E6EAE2</color>
+    <color name="ink_sub">#B4BCAF</color>
+    <color name="line">#394036</color>
+    <color name="accent">#8FD796</color>
+    <color name="on_accent">#06340F</color>
+    <color name="soft">#2C382B</color>
+    <color name="press">#338FD796</color>
+    <color name="ok_bg">#1D3C22</color>
+    <color name="ok_ink">#C4EFC7</color>
+    <color name="idle_bg">#2A2F28</color>
+    <color name="idle_ink">#E0E5DC</color>
+    <color name="warn_bg">#4B1B15</color>
+    <color name="warn_ink">#FFDAD4</color>
+</resources>

@@ -16,7 +16,9 @@
         <activity
             android:name=".MainActivity"
             android:exported="true"
-            android:label="読み上げボイボ君">
+            android:label="読み上げボイボ君"
+            android:launchMode="singleTop"
+            android:theme="@style/AppTheme">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
@@ -30,7 +32,28 @@
         <activity
             android:name=".VoiceSelectActivity"
             android:exported="false"
-            android:label="声の選択" />
+            android:label="声を選ぶ"
+            android:theme="@style/AppTheme"
+            android:windowSoftInputMode="stateHidden|adjustResize" />
+
+        <activity
+            android:name=".SetupActivity"
+            android:exported="false"
+            android:label="使い方と最初の設定"
+            android:theme="@style/AppTheme" />
+
+        <activity
+            android:name=".DetailSettingsActivity"
+            android:exported="false"
+            android:label="詳しい設定"
+            android:theme="@style/AppTheme"
+            android:windowSoftInputMode="stateHidden|adjustResize" />
+
+        <activity
+            android:name=".DiagActivity"
+            android:exported="false"
+            android:label="診断"
+            android:theme="@style/AppTheme" />
 
         <activity
             android:name=".CheckTtsDataActivity"
@@ -48,7 +71,8 @@
         <activity
             android:name=".ReadTextActivity"
             android:exported="true"
-            android:label="読み上げボイボ君で読む">
+            android:label="読み上げボイボ君で読む"
+            android:theme="@style/AppTheme">
             <intent-filter android:label="読み上げボイボ君で読む">
                 <action android:name="android.intent.action.PROCESS_TEXT" />
                 <category android:name="android.intent.category.DEFAULT" />
