@@ -19,7 +19,7 @@ import java.util.Locale;
  * 毎日使う画面。上から「いま読むか」「どのアプリを読むか」「声と速さ」。
  * たまにしか使わないものは別の画面に分ける:
  * 使い方と最初の設定（SetupActivity）、詳しい設定（DetailSettingsActivity）、
- * 診断（DiagActivity）。
+ * 診断（DiagActivity）、アプリの更新（UpdateActivity）。
  */
 public class MainActivity extends BaseActivity {
     /** 速さの −/＋ ボタン1回分（%）。 */
@@ -31,6 +31,11 @@ public class MainActivity extends BaseActivity {
     private TextView stateDetail;
     private Button stateButton;
     private Button notifyButton;
+    private LinearLayout updateBox;
+    private TextView updateTitle;
+    private Button updateRow;
+    /** この画面を開いてから、もう触ったか。 */
+    private boolean touched;
     private Switch museSwitch;
     private Switch lineSwitch;
     private Button voiceRow;
@@ -47,6 +52,7 @@ public class MainActivity extends BaseActivity {
         prefs = getSharedPreferences(SelectionReadService.AUTO_PREFS, MODE_PRIVATE);
         LinearLayout body = Ui.page(this, "読み上げボイボ君", false);
         addState(body);
+        addUpdate(body);
         addAutoRead(body);
         addVoiceAndSpeed(body);
         addOtherPages(body);
@@ -83,18 +89,7 @@ public class MainActivity extends BaseActivity {
         state = HomeState.of(on, connectedAt > 0 || disconnectedAt > 0, muse, line,
                 "初期化失敗".equals(VoicevoxEngine.initState));
 
-        int bg = R.color.idle_bg;
-        int ink = R.color.idle_ink;
-        if (state.kind == HomeState.Kind.OK) {
-            bg = R.color.ok_bg;
-            ink = R.color.ok_ink;
-        } else if (state.kind == HomeState.Kind.WARN) {
-            bg = R.color.warn_bg;
-            ink = R.color.warn_ink;
-        }
-        stateCard.setBackground(Ui.round(getColor(bg), Ui.dp(this, 16)));
-        stateTitle.setTextColor(getColor(ink));
-        stateDetail.setTextColor(getColor(ink));
+        Ui.stateColors(stateCard, state.kind, stateTitle, stateDetail);
         setIfChanged(stateTitle, state.title);
         String detail = state.detail;
         if (state.next == HomeState.Next.ACCESSIBILITY
@@ -128,6 +123,43 @@ public class MainActivity extends BaseActivity {
         } else {
             Ui.openAccessibilitySettings(this);
         }
+    }
+
+    // ---- 新しい版のお知らせ ----
+
+    /** 枠の場所だけを取っておく。中身は、新しい版があるときに初めて作る。 */
+    private void addUpdate(LinearLayout body) {
+        updateBox = Ui.column(this);
+        body.addView(updateBox, Ui.matchWrap());
+    }
+
+    private void updateNotice() {
+        Release latest = Updates.notice(this);
+        updateRow.setText(Ui.twoLines(this, "アプリの更新", latest != null
+                ? "新しい版 v" + latest.version + " があります"
+                : "新しい版があるか確かめる"));
+        if (latest == null) {
+            updateBox.setVisibility(View.GONE);
+            return;
+        }
+        // 触り始めてから枠が増えると、下のスイッチがずれて押し間違える。
+        // そのときは、次にこの画面を開いたときに出す
+        if (touched && updateBox.getVisibility() == View.GONE) return;
+        if (updateTitle == null) {
+            LinearLayout card = Ui.card(updateBox, null);
+            updateTitle = Ui.label(card, "");
+            Ui.text(card, "いまは " + Ui.versionName(this) + " です。");
+            Ui.secondary(card, "更新の画面を開く",
+                    () -> openPage(UpdateActivity.class));
+        }
+        updateBox.setVisibility(View.VISIBLE);
+        setIfChanged(updateTitle, "新しい版 v" + latest.version + " があります");
+    }
+
+    @Override
+    public void onUserInteraction() {
+        super.onUserInteraction();
+        touched = true;
     }
 
     // ---- どのアプリを読むか ----
@@ -234,6 +266,8 @@ public class MainActivity extends BaseActivity {
         Ui.link(card, Ui.twoLines(this, "詳しい設定",
                         "自分の文章も読む、画面の端の丸など"),
                 () -> openPage(DetailSettingsActivity.class));
+        Ui.divider(card);
+        updateRow = Ui.link(card, "", () -> openPage(UpdateActivity.class));
     }
 
     private void addFooter(LinearLayout body) {
@@ -256,6 +290,17 @@ public class MainActivity extends BaseActivity {
         updateVoice();
         speed.refresh();
         updateTuning();
+        touched = false;
+        Updates.watch(this, this::updateNotice);
+        updateNotice();
+        // 画面が出るのを待たせないよう、描いた後に調べ始める
+        updateBox.post(() -> Updates.checkDaily(this));
+    }
+
+    @Override
+    protected void onPause() {
+        Updates.unwatch(this);
+        super.onPause();
     }
 
     @Override

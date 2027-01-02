@@ -44,6 +44,8 @@ public class PackageReplacedReceiver extends BroadcastReceiver {
                 SelectionReadService.notifyServiceOff(context);
             }
             StatusWidgetProvider.refresh(context);
+            // 更新に使ったファイル（約110MB）は、もう要らない
+            Updates.clear(context);
         } catch (Exception e) {
             Log.e(TAG, "package replaced check failed", e);
         }

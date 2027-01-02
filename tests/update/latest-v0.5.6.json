@@ -1,0 +1,33 @@
+{
+  "url": "https://api.github.com/repos/masashi68/boibo-kun/releases/506594184",
+  "html_url": "https://github.com/masashi68/boibo-kun/releases/tag/v0.5.6",
+  "id": 506594184,
+  "tag_name": "v0.5.6",
+  "target_commitish": "main",
+  "name": "読み上げボイボ君 v0.5.6",
+  "draft": false,
+  "immutable": false,
+  "prerelease": false,
+  "created_at": "2027-01-01T15:11:37Z",
+  "updated_at": "2027-01-01T15:12:46Z",
+  "published_at": "2027-01-01T15:12:46Z",
+  "assets": [
+    {
+      "url": "https://api.github.com/repos/masashi68/boibo-kun/releases/assets/984357566",
+      "id": 984357566,
+      "name": "boibo-kun-0.5.6-debug.apk",
+      "label": "",
+      "content_type": "application/vnd.android.package-archive",
+      "state": "uploaded",
+      "size": 110079486,
+      "digest": "sha256:029ace974e0ab194b8e0034e686bf410dfc1aacedf82825c50d382f0edfeee61",
+      "download_count": 2,
+      "created_at": "2027-01-01T15:11:52Z",
+      "updated_at": "2027-01-01T15:12:44Z",
+      "browser_download_url": "https://github.com/masashi68/boibo-kun/releases/download/v0.5.6/boibo-kun-0.5.6-debug.apk"
+    }
+  ],
+  "tarball_url": "https://api.github.com/repos/masashi68/boibo-kun/tarball/v0.5.6",
+  "zipball_url": "https://api.github.com/repos/masashi68/boibo-kun/zipball/v0.5.6",
+  "body": "## 読み上げボイボ君 v0.5.6\n\n- \"引用\"、{かっこ}、[かっこ] と \\ を含む文\n"
+}

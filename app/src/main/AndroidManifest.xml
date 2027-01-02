@@ -4,6 +4,9 @@
     <uses-permission android:name="android.permission.INTERNET" />
     <!-- 更新で常駐読み上げ（ユーザー補助）がオフになったときの通知用 -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- 「アプリの更新」で、ダウンロードした新しい版をAndroidのインストール画面に渡す用。
+         これだけでは入らない。利用者が設定で許可し、確認画面で「更新」を押したときだけ入る -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
 
     <application
         android:label="読み上げボイボ君"
@@ -80,6 +83,19 @@
             android:exported="false"
             android:label="診断"
             android:theme="@style/AppTheme" />
+
+        <activity
+            android:name=".UpdateActivity"
+            android:exported="false"
+            android:label="アプリの更新"
+            android:theme="@style/AppTheme" />
+
+        <!-- ダウンロードした新しい版を、Androidのインストール画面にだけ読ませる -->
+        <provider
+            android:name=".UpdateFileProvider"
+            android:authorities="jp.boibokun.tts.update"
+            android:exported="false"
+            android:grantUriPermissions="true" />
 
         <activity
             android:name=".CheckTtsDataActivity"

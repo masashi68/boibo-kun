@@ -314,6 +314,19 @@ final class Ui {
         return lp;
     }
 
+    /** 画面の一番上の答えの色。正常は緑、故障ではない知らせは灰色、困りごとは赤。 */
+    static void stateColors(LinearLayout card, HomeState.Kind kind, TextView... texts) {
+        Context c = card.getContext();
+        boolean ok = kind == HomeState.Kind.OK;
+        boolean warn = kind == HomeState.Kind.WARN;
+        card.setBackground(round(c.getColor(ok ? R.color.ok_bg
+                : warn ? R.color.warn_bg : R.color.idle_bg), dp(c, 16)));
+        for (TextView t : texts) {
+            t.setTextColor(c.getColor(ok ? R.color.ok_ink
+                    : warn ? R.color.warn_ink : R.color.idle_ink));
+        }
+    }
+
     static GradientDrawable round(int color, float radiusPx) {
         GradientDrawable d = new GradientDrawable();
         d.setColor(color);

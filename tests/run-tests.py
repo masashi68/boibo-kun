@@ -15,6 +15,8 @@ Androidが音を受け取って鳴らす動きの代わりを置いて実コー�
 読み上げまでを、合成の代用品とつないで調べる。
 LINEの顔文字と絵文字（tests/line/）は、外すものと、外してはいけない
 普通のかっこや式を調べる。
+アプリの更新（tests/update/）は、GitHubの返事の読み方、新しい版の決め方、
+通信の行き先と失敗の扱いを、GitHubの代わりを置いて調べる（つながない）。
 画面（tests/ui/）は、状態の言葉と声の検索のほか、画面の登録漏れと
 版の番号の食い違い、顔の絵と出典の食い違いを調べる。
 使い方: python3 tests/run-tests.py
@@ -751,6 +753,19 @@ assert f"### {version[1]} (versionCode {version[0]})" in read("README.md"), \
     f"README has no entry for {version}"
 print("PASS screens registered, version", version)
 
+# ---- アプリの更新: 権限・ファイルの窓口・読み上げとの切り離し ----
+permissions = re.findall(r'<uses-permission android:name="android\.permission\.(\w+)"', manifest)
+assert sorted(permissions) == ["INTERNET", "POST_NOTIFICATIONS", "REQUEST_INSTALL_PACKAGES"], \
+    f"permissions changed (確認なしに更新する UPDATE_PACKAGES_WITHOUT_USER_ACTION は使わない): {permissions}"
+provider = re.search(r"<provider(.*?)/>", manifest, re.S).group(1)
+assert 'android:name=".UpdateFileProvider"' in provider and 'android:exported="false"' in provider \
+    and 'android:authorities="jp.boibokun.tts.update"' in provider \
+    and 'android:grantUriPermissions="true"' in provider, f"provider: {provider}"
+for name in ["SelectionReadService", "BoiboTtsService", "TextPlayer", "VoicevoxEngine"]:
+    assert not re.search(r"\bUpdate\w*\b|\bGitHub\b", read(f"{JAVA_DIR}/{name}.java")), \
+        f"reading must not wait for updates: {name}"
+print("PASS update: permissions", permissions)
+
 # ---- 顔の絵: 使うキャラ・入っている絵・出典の記載がそろっていること ----
 faces = dict(re.findall(r'case "([^"]+)": return R\.drawable\.(face_\w+);',
                         read(JAVA_DIR + "/FaceIcon.java")))
@@ -915,6 +930,18 @@ with tempfile.TemporaryDirectory() as d:
                glob.glob(os.path.join(xd, "**", "*.java"), recursive=True)]
     subprocess.run([JAVAC, "-encoding", "UTF-8"] + sources, cwd=xd, check=True)
     subprocess.run([JAVA, "jp.boibokun.tts.MixTest"], cwd=xd, check=True)
+
+    # ---- アプリの更新（GitHubの返事・版の比べ方・言葉・通信） ----
+    gd = os.path.join(d, "update")
+    shutil.copytree(os.path.join(ROOT, "tests", "update"), gd)
+    for name in ["Release.java", "GitHub.java", "UpdateProblem.java", "UpdateState.java",
+                 "HomeState.java"]:
+        shutil.copy(os.path.join(ROOT, JAVA_DIR, name),
+                    os.path.join(gd, "jp/boibokun/tts", name))
+    sources = [os.path.relpath(p, gd) for p in
+               glob.glob(os.path.join(gd, "**", "*.java"), recursive=True)]
+    subprocess.run([JAVAC, "-encoding", "UTF-8"] + sources, cwd=gd, check=True)
+    subprocess.run([JAVA, "jp.boibokun.tts.UpdateTest", "latest-v0.5.6.json"], cwd=gd, check=True)
 
     # ---- 画面の言葉とキャラ検索 ----
     ud = os.path.join(d, "ui")
