@@ -1,6 +1,8 @@
 package jp.boibokun.tts;
 
 import android.app.Activity;
+import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.content.SharedPreferences;
 import android.graphics.Typeface;
 import android.os.Build;
@@ -10,21 +12,31 @@ import android.text.Spanned;
 import android.text.style.LeadingMarginSpan;
 import android.widget.Button;
 import android.widget.LinearLayout;
+import android.widget.Switch;
 import android.widget.TextView;
 
+import java.text.SimpleDateFormat;
+import java.util.Date;
+import java.util.LinkedHashMap;
 import java.util.Locale;
+import java.util.Map;
 
 /**
- * 診断。読む・読まないの判定の記録を、できるだけ1枚の画像に収まるように
- * 小さめの字で詰めて並べる。設定の画面と分かれたので、画像だけで状況が
- * 分かるよう、バージョンと今の設定も先頭に出す。
+ * 診断。読む・読まないの判定の記録を、小さめの字で詰めて並べる。コピーか画像
+ * だけで状況が分かるよう、バージョンと今の設定も先頭に出す。
  */
 public class DiagActivity extends BaseActivity {
     private static final String NONE = "まだ記録がありません";
+    private static final String COPY = "診断をコピー";
 
+    private Button copy;
+    private TextView copyNote;
+    private final Map<String, TextView> sections = new LinkedHashMap<>(); // 画面の順
     private TextView summary;
     private TextView judge;
     private TextView talk;
+    private TextView linePlay;
+    private TextView lineSkip;
     private TextView play;
     private TextView skip;
     private TextView reader;
@@ -41,29 +53,41 @@ public class DiagActivity extends BaseActivity {
         header.addView(refresh);
         LinearLayout body = Ui.page(this, header);
 
+        LinearLayout top = Ui.card(body, null);
+        ((LinearLayout.LayoutParams) top.getLayoutParams()).topMargin = 0;
+        copy = Ui.secondary(top, COPY, this::copyAll);
+        copyNote = Ui.note(top, "");
+
         LinearLayout log = Ui.card(body, null);
-        ((LinearLayout.LayoutParams) log.getLayoutParams()).topMargin = 0;
         summary = lines(log);
         judge = section(log, "自動読み上げ診断（直近の判定）");
         talk = section(log, "トーク名判定（直近5行）");
+        linePlay = section(log, "LINE再生開始（直近10行）");
+        lineSkip = section(log, "LINEで読まなかった文（直近8行）");
         play = section(log, "Muse再生開始（直近10行）");
         skip = section(log, "Museで読まなかった文（直近6行）");
         reader = section(log, "小説アプリなどからの読み上げ（直近5回、単位はミリ秒）");
         synth = section(log, "声の合成");
 
         LinearLayout tools = Ui.card(body, "調べるとき");
-        Ui.note(tools, "おかしいと思ったら、すぐにこの画面を開いて画像を残すと、"
-                + "理由を調べられます。古い記録から消えていきます。");
+        Ui.note(tools, "おかしいと思ったら、すぐにこの画面を開いて「" + COPY + "」を押し、"
+                + "メモなどに貼っておくと、理由を調べられます。古い記録から消えていきます。");
         Button test = Ui.secondary(tools, "",
                 () -> speaker.toggle(TestSpeaker.longText(this)));
         speaker = new TestSpeaker(this, test, "");
         Ui.note(tools, "読み終わってから「更新」を押すと、合成にかかった時間が出ます。");
         Ui.divider(tools);
-        DetailSettingsActivity.prefSwitch(tools,
-                getSharedPreferences(SelectionReadService.AUTO_PREFS, MODE_PRIVATE),
-                SelectionReadService.DIAG_LINE_BODY_KEY, false,
-                "LINEの本文も診断に残す",
-                "オフなら文字数だけ。オンの間の画像には、相手の発言が写ります");
+        SharedPreferences prefs = getSharedPreferences(
+                SelectionReadService.AUTO_PREFS, MODE_PRIVATE);
+        boolean lineBody = prefs.getBoolean(SelectionReadService.DIAG_LINE_BODY_KEY, false);
+        showCopyNote(lineBody);
+        Switch bodySwitch = Ui.toggle(tools, "LINEの本文も診断に残す",
+                "オフなら文字数だけ。オンの間は、コピーにも画像にも、相手の発言が入ります");
+        bodySwitch.setChecked(lineBody);
+        bodySwitch.setOnCheckedChangeListener((v, on) -> {
+            prefs.edit().putBoolean(SelectionReadService.DIAG_LINE_BODY_KEY, on).apply();
+            showCopyNote(on);
+        });
         update();
     }
 
@@ -75,7 +99,9 @@ public class DiagActivity extends BaseActivity {
         t.setTextColor(getColor(R.color.accent));
         Ui.heading(t);
         ((LinearLayout.LayoutParams) t.getLayoutParams()).topMargin = Ui.dp(this, 6);
-        return lines(card);
+        TextView content = lines(card);
+        sections.put(title, content);
+        return content;
     }
 
     private TextView lines(LinearLayout card) {
@@ -104,6 +130,23 @@ public class DiagActivity extends BaseActivity {
         return out;
     }
 
+    private void showCopyNote(boolean lineBody) {
+        copyNote.setText(DiagText.copyNote(lineBody));
+        copyNote.setTextColor(getColor(lineBody ? R.color.warn_ink : R.color.ink_sub));
+    }
+
+    /** 画面に出ているものを全部、見出しと順番のままコピーする。 */
+    private void copyAll() {
+        update();
+        Map<String, CharSequence> texts = new LinkedHashMap<>();
+        sections.forEach((title, content) -> texts.put(title, content.getText()));
+        String at = new SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(new Date());
+        getSystemService(ClipboardManager.class).setPrimaryClip(
+                ClipData.newPlainText("診断", DiagText.all(at, summary.getText(), texts)));
+        copy.setText("コピーしました");
+        copy.postDelayed(() -> copy.setText(COPY), 2000);
+    }
+
     private void update() {
         SharedPreferences d = getSharedPreferences(
                 SelectionReadService.DIAG_PREFS, MODE_PRIVATE);
@@ -111,6 +154,10 @@ public class DiagActivity extends BaseActivity {
         judge.setText(log(d.getString(SelectionReadService.DIAG_LOG_KEY, ""),
                 NONE + "（常駐読み上げをオンにして他のアプリを開くと記録されます）"));
         talk.setText(log(d.getString(SelectionReadService.DIAG_TALK_LOG_KEY, ""), NONE));
+        linePlay.setText(log(d.getString(
+                SelectionReadService.DIAG_LINE_PLAY_LOG_KEY, ""), NONE));
+        lineSkip.setText(log(d.getString(
+                SelectionReadService.DIAG_LINE_SKIP_LOG_KEY, ""), NONE));
         play.setText(log(d.getString(SelectionReadService.DIAG_PLAY_LOG_KEY, ""), NONE));
         skip.setText(log(d.getString(SelectionReadService.DIAG_SKIP_LOG_KEY, ""), NONE));
         reader.setText(log(getSharedPreferences("diag", MODE_PRIVATE)

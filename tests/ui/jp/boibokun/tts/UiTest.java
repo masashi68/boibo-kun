@@ -118,8 +118,23 @@ public class UiTest {
         check(got.equals(expected), "style search " + query + " -> " + got);
     }
 
+    /** コピーする診断は、見出しを画面の順に並べ、中身を省かない。 */
+    static void diagText() {
+        Map<String, String> sections = new java.util.LinkedHashMap<>();
+        sections.put("トーク名判定（直近5行）", "20:01:02 一行目\n20:01:01 二行目");
+        sections.put("LINE再生開始（直近10行）", "まだ記録がありません");
+        check(DiagText.all("2027-01-02 20:15:00", "バージョン: v0\n常駐 オン", sections).equals(
+                "読み上げボイボ君の診断 2027-01-02 20:15:00\nバージョン: v0\n常駐 オン\n"
+                        + "\n■ トーク名判定（直近5行）\n20:01:02 一行目\n20:01:01 二行目\n"
+                        + "\n■ LINE再生開始（直近10行）\nまだ記録がありません\n"), "diag copy text");
+        check(DiagText.copyNote(true).contains("相手の発言もコピーに入ります"), "diag note on");
+        check(DiagText.copyNote(false).contains("LINEは文字数だけ")
+                && DiagText.copyNote(false).contains("Museの文の書き出しは入り"), "diag note off");
+    }
+
     public static void main(String[] args) {
         credits();
+        diagText();
         // ---- いま読むか（全部の組み合わせ） ----
         for (int i = 0; i < 32; i++) {
             boolean on = (i & 1) != 0, ever = (i & 2) != 0;
