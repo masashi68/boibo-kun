@@ -1742,7 +1742,8 @@ public class ServiceTest {
     static int museView(boolean hidden, boolean typing, int y, String... rows) {
         int end = typing ? 1350 : 2200;
         AccessibilityNodeInfo root = node(MUSE, "", 0, 0, 1080, 2400);
-        root.children.add(node(MUSE, "ずん", 500, 90, 580, 140));
+        // v0.6.22: 画面上部の名前は会話に重なって表示され、動かない
+        root.children.add(node(MUSE, "ずん", 505, 400, 577, 455));
         int at = 0;
         for (String row : rows) {
             boolean own = row.charAt(0) == 'o';
@@ -1839,6 +1840,99 @@ public class ServiceTest {
         }
     }
 
+    // v0.6.22: 画面上部に固定された名前は読まず、返事の中の短い文字は読む
+    static void museFixedName() throws Exception {
+        for (boolean frame : new boolean[]{true, false}) {
+            freshService();
+            for (int step = 0; step < 6; step++) {
+                // 会話が上へ動いて、枠の上に名前が重なる
+                int y = 900 - step * 120;
+                AccessibilityNodeInfo root = node(MUSE, "", 0, 0, 1080, 2400);
+                root.children.add(node(MUSE, "前の返事なのだ。これは起動した時から出ている文なのだ。",
+                        88, y - 400, 940, y - 280));
+                root.children.add(node(MUSE, "数を教えて", 700, y - 200, 1000, y - 140));
+                if (step > 1) {
+                    AccessibilityNodeInfo box = node(MUSE, "", 43, y, 961, y + 700);
+                    AccessibilityNodeInfo in = frame ? box : root;
+                    in.children.add(node(MUSE, "在庫の数は次のとおりなのだ。確かめてほしいのだ。",
+                            88, y + 30, 940, y + 150));
+                    in.children.add(node(MUSE, "えんぴつ", 88, y + 400, 260, y + 460));
+                    in.children.add(node(MUSE, "十二本", 450, y + 400, 580, y + 460));
+                    in.children.add(node(MUSE, "足りないものがあれば、すぐに教えてほしいのだ。",
+                            88, y + 500, 940, y + 620));
+                    if (frame) root.children.add(box);
+                }
+                root.children.add(node(MUSE, "ずん", 505, 400, 577, 455));
+                root.children.add(node(MUSE, "メッセージ", 185, 2260, 420, 2320));
+                AccessibilityService.root = root;
+                event(MUSE);
+                settle(2500);
+            }
+            String said = String.join("", spoken());
+            check(!said.contains("ずん"), "fixed name is not read " + frame + ": " + spoken());
+            check(said.contains("足りない") && (!frame || said.contains("えんぴつ") && said.contains("十二本")),
+                    "short cells in a reply are read " + frame + ": " + spoken());
+        }
+    }
+
+    // v0.6.22: 向きのわからない速いスクロールでさかのぼっても、昔の返事は読まない
+    static void museJumpBack() throws Exception {
+        String[] own = {"テスト", "続けて", "はい、だけで答えて"};
+        for (int step : new int[]{3, 5, 7}) {
+            freshService();
+            List<String> rows = new ArrayList<>();
+            for (int i = 0; i < 30; i++) {
+                rows.add("o" + own[(i * i + i / 3) % 3]);
+                rows.add("a昔の返事" + i + "番なのだ。" + (i % 2 == 0 ? "" : "前に届いていた返事で、読まれてはいけないのだ。"));
+            }
+            int from = rows.size() - 5;
+            museRows(rows, from);
+            settle(4000);
+            rows.add("oテスト");
+            museRows(rows, ++from);
+            settle(1000);
+            rows.add("a新しい返事なのだ。この文だけを読むのだ。");
+            museRows(rows, ++from);
+            settle(8000);
+            String said = String.join("", spoken());
+            check(said.equals("新しい返事なのだ。この文だけを読むのだ。"), "new reply before jump " + step + ": " + spoken());
+            AudioTrack.SPOKEN.clear();
+            while (from > 0) {
+                museRows(rows, from = Math.max(0, from - step));
+                quick(300);
+            }
+            settle(3000);
+            while (from < rows.size() - 5) {
+                museRows(rows, from = Math.min(rows.size() - 5, from + step));
+                quick(300);
+            }
+            settle(8000);
+            check(spoken().isEmpty(), "jump back reads nothing " + step + ": " + spoken());
+        }
+    }
+
+    /** 会話の一部（5行）を、向きのわからないスクロールのあとに表示する。 */
+    static void museRows(List<String> rows, int from) {
+        AccessibilityEvent e = new AccessibilityEvent();
+        e.type = AccessibilityEvent.TYPE_VIEW_SCROLLED;
+        e.pkg = MUSE;
+        service.onAccessibilityEvent(e);
+        AccessibilityNodeInfo root = node(MUSE, "", 0, 0, 1080, 2400);
+        int y = 200;
+        for (String row : rows.subList(from, from + 5)) {
+            boolean mine = row.charAt(0) == 'o';
+            String text = row.substring(1);
+            int bottom = y + 60 * ((text.length() - 1) / 20 + 1);
+            AccessibilityNodeInfo box = node(MUSE, "", mine ? 620 : 43, y - 25, mine ? 1036 : 961, bottom + 25);
+            box.children.add(node(MUSE, text, mine ? 660 : 88, y, mine ? 1000 : 940, bottom));
+            root.children.add(box);
+            y = bottom + 60;
+        }
+        root.children.add(node(MUSE, "メッセージ", 185, 2260, 420, 2320));
+        AccessibilityService.root = root;
+        event(MUSE);
+    }
+
     public static void main(String[] args) throws Exception {
         callTest(15000);
         callTest(40000);
@@ -1895,6 +1989,8 @@ public class ServiceTest {
         museSameReplyAgain();
         museHeadingsInReply();
         museLongReply();
+        museFixedName();
+        museJumpBack();
         System.out.println("ALL PASS (service)");
     }
 }

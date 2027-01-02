@@ -637,6 +637,8 @@ public class SelectionReadService extends AccessibilityService {
         long upTurn;      // 自分の発言: すぐ上の返事の回
         long seenAt;      // 初めて見えた時刻
         long newAt;       // 自分の発言: 会話の一番下に現れた時刻
+        boolean sure;          // 自分の発言: 送ったばかりと確かめられたか
+        boolean fresh;         // 前から見えていた文の下に、新しく出た文か
         boolean attached; // 自分の発言: 前回見えていた文の下に増えたか
         int key;
         int top;
@@ -661,6 +663,8 @@ public class SelectionReadService extends AccessibilityService {
     private MuseItem museBottom;    // 会話の一番下の文
     private boolean museBack = false; // さかのぼって見ている間か
     private long museBackAtMs = 0;
+    // 画面が動いても同じ位置に残る短い文字（画面上部の名前等）
+    private final java.util.HashSet<String> museFixed = new java.util.HashSet<>();
     private Rect museFrameNow;      // 収集中の返事の枠
     private int museScreenWidth = 0;
     private long chainCounter = 0;
@@ -3711,6 +3715,8 @@ public class SelectionReadService extends AccessibilityService {
             }
         }
         boolean known = lineInputTop > screenHeight * 0.3f;
+        boolean framed = false; // 返事の枠が取れている画面か
+        for (BlockInfo b : blocks.values()) framed |= b.museFrame != null;
         Iterator<BlockInfo> it = blocks.values().iterator();
         while (it.hasNext()) {
             BlockInfo b = it.next();
@@ -3721,13 +3727,30 @@ public class SelectionReadService extends AccessibilityService {
                     && (b.bounds.top + b.bounds.bottom) / 2 >= lineInputTop;
             boolean hint = isMuseInputHint(b.text);
             if (hint) museHintShown = true;
-            if (!below && !hint) continue;
+            if (!below && !hint) {
+                // 返事は左寄せなので、枠の外で左端から離れた短い文字は部品
+                // （画面上部の名前等）。枠が取れない画面では表のマス目と
+                // 区別できないので、画面の上の方だけにする。画面が動いても
+                // 同じ位置に残っていた文字も部品とみなす
+                if (b.museFrame == null && b.bounds != null
+                        && !isOwnMessage(b, museScreenWidth, KIND_MUSE)
+                        && (museFixed.contains(museSpot(b))
+                                || b.bounds.left >= museScreenWidth * 0.3f
+                                && (framed || b.bounds.bottom < screenHeight * 0.3f))) {
+                    it.remove();
+                }
+                continue;
+            }
             it.remove();
             if (lineButtonDiagSeen.add("Muse入力欄 " + b.text)) {
                 diag(pkg, periodic ? "periodic" : "scan",
                         "入力欄の文字として除外", b.text);
             }
         }
+    }
+
+    private static String museSpot(BlockInfo b) {
+        return b.text + "\n@" + b.bounds.left + "," + b.bounds.top + "," + b.bounds.bottom;
     }
 
     static boolean isMuseInputHint(String s) {
@@ -3814,6 +3837,12 @@ public class SelectionReadService extends AccessibilityService {
     private boolean museSameReply(BlockInfo upper, BlockInfo lower, int screenWidth) {
         if (upper.bounds == null || lower.bounds == null) return false;
         if (upper.museFrame != null && upper.museFrame == lower.museFrame) return true;
+        // 枠の中の部品ではなく、上に重なって見えているだけの文字（画面上部の
+        // 名前等）は、位置が枠の内側でも返事ではない
+        if (upper.museFrame != null || lower.museFrame != null) {
+            return upper.museFrame != null && lower.museFrame != null
+                    && museStacked(upper, lower, screenWidth);
+        }
         for (Rect r : upper.ancestorBounds) {
             // 画面幅いっぱいの一覧ではなく、左寄せの枠（吹き出し）だけ
             if (r.right <= screenWidth * 0.95f && r.width() >= screenWidth * 0.1f
@@ -3822,6 +3851,10 @@ public class SelectionReadService extends AccessibilityService {
                 return true;
             }
         }
+        return museStacked(upper, lower, screenWidth);
+    }
+
+    private static boolean museStacked(BlockInfo upper, BlockInfo lower, int screenWidth) {
         return Math.abs(upper.bounds.left - lower.bounds.left) <= screenWidth * 0.09f
                 && lower.bounds.top - upper.bounds.bottom <= screenWidth * 0.12f;
     }
@@ -3902,6 +3935,16 @@ public class SelectionReadService extends AccessibilityService {
             last = i;
         }
         if (first < 0) java.util.Arrays.fill(at, -1);
+        for (int i = 0; i < n && first >= 0; i++) {
+            MuseItem c = cur.get(i);
+            if (at[i] >= 0 && c.ui && c.info.bounds != null
+                    && c.top == prev.get(at[i]).top && c.bottom == prev.get(at[i]).bottom
+                    && Math.abs(museMoved(cur.get(first), prev.get(at[first]))) > 30
+                    && Math.abs(museMoved(cur.get(last), prev.get(at[last]))) > 30) {
+                if (museFixed.size() >= 100) museFixed.clear();
+                museFixed.add(museSpot(c.info));
+            }
+        }
         boolean[] hit = new boolean[n];
         for (int i = 0; i < n; i++) {
             if (at[i] < 0) continue;
@@ -3912,6 +3955,19 @@ public class SelectionReadService extends AccessibilityService {
             c.seenAt = p.seenAt;
             c.newAt = p.newAt;
             c.attached = p.attached;
+            c.sure = p.sure;
+        }
+        // 前回と重なった文が「テスト」「はい」のような、何度も出てくる短い文
+        // だけなら、別の場所へ飛んだのかもしれない。同じ位置にあるか、送った
+        // ばかりの発言か、いくつも続けて重なったときだけ、同じ場所と言い切る
+        boolean firm = false;
+        int shared = 0;
+        for (int i = 0; i < n; i++) {
+            MuseItem c = cur.get(i);
+            if (!hit[i] || c.ui) continue;
+            firm |= ++shared >= 3 || Math.abs(museMoved(c, prev.get(at[i]))) <= 30
+                    || (c.own ? c.sure && now - c.newAt <= MUSE_SENT_KEEP_MS
+                            : c.text.length() >= 10);
         }
         setMuseKeys(cur, at, prev, dir);
         markMuseGone(cur, at, prev, first, last, now);
@@ -3930,6 +3986,7 @@ public class SelectionReadService extends AccessibilityService {
                 c.newAt = now;
                 c.attached = up == null || (first >= 0 && first < i);
                 c.upTurn = up == null ? tail : 0;
+                c.sure = c.attached && (firm || now - museSendAtMs <= MUSE_SEND_WINDOW_MS);
             }
             if (i == lowestOwn && c.turn == 0 && c.newAt > 0
                     && now - c.newAt <= MUSE_SEND_WINDOW_MS
@@ -3944,6 +4001,7 @@ public class SelectionReadService extends AccessibilityService {
                 while (museTurns.size() > 4) museTurns.removeLast();
                 museTurnSendAtMs = museSendAtMs;
                 c.turn = t.id;
+                c.sure = true;
                 for (int k = i + 1; k < n; k++) {
                     if (cur.get(k).seenAt >= c.newAt) cur.get(k).turn = t.id;
                 }
@@ -3994,8 +4052,9 @@ public class SelectionReadService extends AccessibilityService {
             BlockInfo b = c.info;
             MuseItem up = museNear(cur, i, -1);
             if (c.own && up != null) c.upTurn = up.turn;
-            b.museBelow = first >= 0 && first < i && !hit[i]
+            b.museBelow = first >= 0 && first < i && !hit[i] && (firm || dir > 0)
                     && !(dir < 0 && prev.get(at[first]).top == cur.get(first).top);
+            c.fresh = hit[i] ? prev.get(at[i]).fresh : b.museBelow;
             b.museOld = !hit[i] && (i <= known || (first >= 0 && i < first
                     && museMoved(cur.get(first), prev.get(at[first])) > 0));
             b.museKey = c.key;
@@ -4074,7 +4133,12 @@ public class SelectionReadService extends AccessibilityService {
                 }
             }
             sure = dir >= 0;
-            if (guess == 0 && dir >= 0 && tail > 0) {
+            // さかのぼって見ている間や、向きがわからず、送信していないのに
+            // 知らない自分の発言が見えるときは、昔の会話へ飛んだとみなす
+            boolean old = museBack && now - museBackAtMs <= 10 * 60_000
+                    || (dir == 0 && end < cur.size()
+                            && now - museSendAtMs > MUSE_SEND_WINDOW_MS);
+            if (guess == 0 && dir >= 0 && tail > 0 && !old) {
                 guess = newest.id;
                 sure = dir > 0;
             }
@@ -4245,24 +4309,49 @@ public class SelectionReadService extends AccessibilityService {
         }
         // 一致した文にはさまれた長い文が別の文に入れ替わっていたり、自分の
         // 発言が消えていたりしたら、別の場所
+        boolean[] used = new boolean[prev.size()];
+        for (int j : at) if (j >= 0) used[j] = true;
         for (int i = first, before = first; i <= last; i++) {
             if (at[i] < 0 || cur.get(i).ui) continue;
             boolean was = false, is = false;
+            // 自分の発言どうしにはさまれた返事は、短くても入れ替わらない
+            int least = cur.get(i).own && cur.get(before).own ? 5 : 20;
             for (int j = at[before] + 1; j < at[i]; j++) {
                 if (prev.get(j).own) return false;
-                was |= prev.get(j).text.length() >= 20;
+                was |= !used[j] && prev.get(j).text.length() >= least;
             }
-            for (int k = before + 1; k < i; k++) is |= cur.get(k).text.length() >= 20;
+            for (int k = before + 1; k < i; k++) {
+                // 会話の途中に自分の発言が増えることはない
+                if (cur.get(k).own) return false;
+                is |= at[k] < 0 && cur.get(k).text.length() >= least;
+            }
             if (was && is) return false;
             before = i;
         }
         // 動いた後も画面内に残るはずの文が無ければ別物（書きかけの最後の
         // 文は、書き終わりに表示が変わることがあるので除く）
         if (dir >= 0) bottom = Math.max(bottom, lineInputTop);
+        // 送信していないのに一致した文より下に知らない自分の発言があれば、
+        // 前回の最後の文も残っていなければならない
+        boolean weak = true; // 一致したのが自分の発言だけか
+        int edge = top;      // 枠の外の短い文字も含めた上端
+        for (MuseItem c : cur) if (c.bottom - c.top > 1) edge = Math.min(edge, c.top);
+        for (int i = first; i <= last; i++) weak &= at[i] < 0 || cur.get(i).ui || cur.get(i).own;
+        boolean later = false;
+        for (int i = last + 1; i < cur.size(); i++) later |= cur.get(i).own;
+        later &= lastMuseScanAtMs - museSendAtMs > MUSE_SEND_WINDOW_MS;
         for (int j = 0; j < prev.size(); j++) {
             MuseItem p = prev.get(j);
+            if (p.ui && weak && p.text.length() >= 5
+                    && (j < at[first] ? dir == 0 && p.top + up >= edge && p.bottom + up <= bottom
+                            : j > at[last] && later
+                                    && p.top + down >= top && p.bottom + down <= bottom)) {
+                boolean found = false;
+                for (MuseItem c : cur) found |= c.text.equals(p.text);
+                if (!found) return false;
+            }
             if (p.ui || (j >= at[first] && j <= at[last]) || p.bottom - p.top <= 1
-                    || !(p.own || (p.text.length() >= 20 && p != tail))) continue;
+                    || !(p.own || (p.text.length() >= 20 && (p != tail || later)))) continue;
             int y = j < at[first] ? up : down;
             if (p.top + y >= top && p.bottom + y <= bottom) return false;
         }
@@ -4352,6 +4441,8 @@ public class SelectionReadService extends AccessibilityService {
      */
     private void readMuseGone(List<ReadyBlock> ready, long now) {
         for (MuseItem p : museGone) {
+            // さかのぼって通り過ぎた昔の文は読まない
+            if (p.turn == 0 && !p.fresh) continue;
             String hash = hashFor(KIND_MUSE, hashTextOf(p.info));
             PendingBlock pb = pendingBlocks.get(hash);
             ShortTrack track = museShortTracks.get(hash);
@@ -4359,7 +4450,10 @@ public class SelectionReadService extends AccessibilityService {
                     || (pb == null && (track == null || !p.info.museInReply
                             || !museHeadingReady(p.text)))) continue;
             ReadyBlock rb = new ReadyBlock();
-            rb.text = cleanForReading(p.text);
+            // 書きかけのURLの頭は読まない
+            rb.text = cleanForReading(p.text)
+                    .replaceAll("(?i)(?<![a-z])htt?p?s?:?/?/?$", "").trim();
+            if (rb.text.length() < 2) continue;
             rb.museCtx = p.info.museCtx;
             rb.museTurn = p.turn;
             rb.kind = KIND_MUSE;
