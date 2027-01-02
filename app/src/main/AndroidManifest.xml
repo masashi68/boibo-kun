@@ -43,6 +43,12 @@
             android:theme="@style/AppTheme" />
 
         <activity
+            android:name=".MixActivity"
+            android:exported="false"
+            android:label="声を混ぜる"
+            android:theme="@style/AppTheme" />
+
+        <activity
             android:name=".SetupActivity"
             android:exported="false"
             android:label="使い方と最初の設定"

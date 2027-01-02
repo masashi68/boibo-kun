@@ -56,7 +56,7 @@ final class VoiceTuning {
         }
     }
 
-    static final VoiceTuning STANDARD = new VoiceTuning(standards(), true);
+    static final VoiceTuning STANDARD = new VoiceTuning(standards(), true, null);
 
     /** 前の読み上げからこれだけ空いたら、次を「読み始め」とみなす。 */
     static final long LEAD_AFTER_MS = 1500;
@@ -70,10 +70,13 @@ final class VoiceTuning {
      * Java版だけは指定しないとオフになるので、合成のたびに必ず指定する。
      */
     final boolean upspeak;
+    /** 声の混ぜ方。混ぜないなら null。声の選び方なので、「標準」かどうかには数えない。 */
+    final VoiceMix mix;
 
-    private VoiceTuning(int[] values, boolean upspeak) {
+    private VoiceTuning(int[] values, boolean upspeak, VoiceMix mix) {
         this.values = values;
         this.upspeak = upspeak;
+        this.mix = mix;
     }
 
     private static int[] standards() {
@@ -90,19 +93,27 @@ final class VoiceTuning {
     VoiceTuning with(Item item, int value) {
         int[] v = values.clone();
         v[item.ordinal()] = item.clamp(value);
-        return new VoiceTuning(v, upspeak);
+        return new VoiceTuning(v, upspeak, mix);
     }
 
     VoiceTuning withUpspeak(boolean on) {
-        return new VoiceTuning(values, on);
+        return new VoiceTuning(values, on, mix);
+    }
+
+    VoiceTuning withMix(VoiceMix mix) {
+        return new VoiceTuning(values, upspeak, mix);
     }
 
     boolean isStandard() {
-        return key().equals(STANDARD.key());
+        return valuesKey().equals(STANDARD.valuesKey());
     }
 
     /** 同じ音になる調整なら同じ文字列。先読みした音を使えるかの判定用。 */
     String key() {
+        return valuesKey() + (mix == null ? "" : mix.key());
+    }
+
+    private String valuesKey() {
         return java.util.Arrays.toString(values) + upspeak;
     }
 

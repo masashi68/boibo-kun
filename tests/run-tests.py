@@ -11,6 +11,8 @@ Androidが音を受け取って鳴らす動きの代わりを置いて実コー�
 声の調整（tests/tuning/）は、合成へ渡す値・間・保存を調べる。
 読み方の辞書（tests/yomi/）は、本物の表で文の直し方を、COREの代わりを
 置いて登録した言葉の効き方を調べる。
+声を混ぜる機能（tests/mix/）は、混ぜてよい相手の決まりと、準備から
+読み上げまでを、合成の代用品とつないで調べる。
 画面（tests/ui/）は、状態の言葉とキャラ検索のほか、画面の登録漏れと
 版の番号の食い違いを調べる。
 使い方: python3 tests/run-tests.py
@@ -780,8 +782,8 @@ with tempfile.TemporaryDirectory() as d:
         open(path, "w").write(content)
     tp = os.path.join(pd, "jp/boibokun/tts/TextPlayer.java")
     open(tp, "w").write(PLAYER)
-    shutil.copy(os.path.join(ROOT, JAVA_DIR, "VoiceTuning.java"),
-                os.path.dirname(tp))
+    for name in ["VoiceTuning.java", "VoiceMix.java"]:
+        shutil.copy(os.path.join(ROOT, JAVA_DIR, name), os.path.dirname(tp))
     sources = []
     for root, _, files in os.walk(pd):
         for f in files:
@@ -794,7 +796,7 @@ with tempfile.TemporaryDirectory() as d:
     sd = os.path.join(d, "service")
     shutil.copytree(os.path.join(ROOT, "tests", "service"), sd)
     for name in ["SelectionReadService.java", "TextPlayer.java",
-                 "VoiceTuning.java"]:
+                 "VoiceTuning.java", "VoiceMix.java"]:
         shutil.copy(os.path.join(
             ROOT, "app/src/main/java/jp/boibokun/tts", name),
             os.path.join(sd, "jp/boibokun/tts", name))
@@ -810,7 +812,7 @@ with tempfile.TemporaryDirectory() as d:
     td = os.path.join(d, "tts")
     shutil.copytree(os.path.join(ROOT, "tests", "tts"), td)
     for name in ["BoiboTtsService.java", "SpeechStream.java", "SpeechPace.java",
-                 "VoiceTuning.java"]:
+                 "VoiceTuning.java", "VoiceMix.java"]:
         shutil.copy(os.path.join(ROOT, JAVA_DIR, name),
                     os.path.join(td, "jp/boibokun/tts", name))
     sources = [os.path.relpath(p, td) for p in
@@ -821,8 +823,8 @@ with tempfile.TemporaryDirectory() as d:
     # ---- 声の調整（合成へ渡す値・間・保存） ----
     vd = os.path.join(d, "tuning")
     shutil.copytree(os.path.join(ROOT, "tests", "tuning"), vd)
-    for name in ["VoiceTuning.java", "AudioQueryTuner.java", "VoicePrefs.java",
-                 "VoiceCatalog.java"]:
+    for name in ["VoiceTuning.java", "VoiceMix.java", "AudioQueryTuner.java",
+                 "VoicePrefs.java", "VoiceCatalog.java"]:
         shutil.copy(os.path.join(ROOT, JAVA_DIR, name),
                     os.path.join(vd, "jp/boibokun/tts", name))
     sources = [os.path.relpath(p, vd) for p in
@@ -842,6 +844,21 @@ with tempfile.TemporaryDirectory() as d:
     subprocess.run([JAVAC, "-nowarn", "-encoding", "UTF-8"] + sources, cwd=yd, check=True)
     subprocess.run([JAVA, "jp.boibokun.tts.YomiTest",
                     os.path.join(ROOT, "app/src/main/assets")], cwd=yd, check=True)
+
+    # ---- 声を混ぜる（決まり・計算・準備から読み上げまで） ----
+    xd = os.path.join(d, "mix")
+    shutil.copytree(os.path.join(ROOT, "tests", "mix"), xd)
+    for name in ["Fft.java", "MixBands.java", "MixFilter.java", "MixEnvelope.java",
+                 "MixProfile.java", "MixRules.java", "MixPrefs.java", "MixMaker.java", "VoiceMix.java",
+                 "PhonemeFrames.java", "VoicevoxEngine.java", "SpeechPace.java",
+                 "VoiceTuning.java", "AudioQueryTuner.java", "VoicePrefs.java",
+                 "VoiceCatalog.java"]:
+        shutil.copy(os.path.join(ROOT, JAVA_DIR, name),
+                    os.path.join(xd, "jp/boibokun/tts", name))
+    sources = [os.path.relpath(p, xd) for p in
+               glob.glob(os.path.join(xd, "**", "*.java"), recursive=True)]
+    subprocess.run([JAVAC, "-encoding", "UTF-8"] + sources, cwd=xd, check=True)
+    subprocess.run([JAVA, "jp.boibokun.tts.MixTest"], cwd=xd, check=True)
 
     # ---- 画面の言葉とキャラ検索 ----
     ud = os.path.join(d, "ui")

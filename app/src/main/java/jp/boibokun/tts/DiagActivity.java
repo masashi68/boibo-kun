@@ -126,6 +126,7 @@ public class DiagActivity extends BaseActivity {
         String pkg = p.getString(SelectionReadService.AUTO_PACKAGE_KEY, "");
         String tuned = VoicePrefs.tuning(this).summary();
         String yomi = YomiDict.get(this).summary();
+        VoiceCatalog.Entry partner = MixPrefs.isOn(this) ? MixPrefs.partner(this) : null;
         return "バージョン: " + Ui.versionName(this)
                 + "\n常駐 " + onOff(SelectionReadService.isServiceEnabled(this))
                 + " / Muse " + onOff(p.getBoolean(SelectionReadService.AUTO_KEY, false))
@@ -137,6 +138,9 @@ public class DiagActivity extends BaseActivity {
                 + " " + VoicePrefs.speedPercent(this) + "%"
                 + (tuned.isEmpty() ? "" : " / 調整 " + tuned)
                 + (yomi.isEmpty() ? "" : " / 読み " + yomi)
+                + (partner == null ? "" : " / 混ぜる " + partner.character + " "
+                        + partner.styleName + " " + MixPrefs.percent(this) + "%"
+                        + (MixPrefs.current(this) == null ? "（準備中）" : ""))
                 + (pkg == null || pkg.isEmpty() ? "" : " / 対象 " + pkg);
     }
 

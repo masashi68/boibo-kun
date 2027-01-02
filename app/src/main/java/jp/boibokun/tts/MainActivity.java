@@ -36,6 +36,7 @@ public class MainActivity extends BaseActivity {
     private Button voiceRow;
     private StepSlider speed;
     private Button tuneRow;
+    private Button mixRow;
     private TextView credit;
     private TestSpeaker speaker;
     private HomeState state;
@@ -184,6 +185,8 @@ public class MainActivity extends BaseActivity {
         Ui.link(card, Ui.twoLines(this, "読み間違いを直す",
                         "ユーザー辞書に読みを登録します"),
                 () -> openPage(YomiActivity.class));
+        Ui.divider(card);
+        mixRow = Ui.link(card, "", () -> openPage(MixActivity.class));
     }
 
     /** 選択中の声を表示する（声の選択画面から戻ったとき onResume で更新）。 */
@@ -191,7 +194,16 @@ public class MainActivity extends BaseActivity {
         VoiceCatalog.Entry e = VoicePrefs.selectedEntry(this);
         voiceRow.setText(Ui.twoLines(this, "声: " + e.character + " " + e.styleName,
                 "キャラの名前で探して選べます"));
-        credit.setText(VoiceCatalog.creditFor(e.character)
+        VoiceCatalog.Entry partner = MixPrefs.isOn(this) ? MixPrefs.partner(this) : null;
+        mixRow.setText(Ui.twoLines(this, "声を混ぜる: "
+                        + (partner != null ? partner.character + " " + partner.styleName
+                                + " " + MixPrefs.percent(this) + "%"
+                        : MixPrefs.isOn(this) ? "相手を選んでください" : "オフ"),
+                partner != null && MixPrefs.current(this) == null
+                        ? "準備中です。終わるまでは、いつもの声で読みます"
+                        : "2つの声の中間の音色で読みます（実験機能）"));
+        credit.setText((partner != null ? MixActivity.credits(e, partner)
+                : VoiceCatalog.creditFor(e.character))
                 + "\n非公式の個人開発アプリです（MITライセンス）。"
                 + "VOICEVOX公式とは無関係です。\nバージョン " + Ui.versionName(this));
     }
@@ -236,6 +248,8 @@ public class MainActivity extends BaseActivity {
         super.onResume();
         StatusWidgetProvider.refresh(this);
         updateState();
+        // 準備の途中でアプリが終わっていたら、ここで続きを始める
+        MixMaker.ensure(this);
         updateVoice();
         speed.refresh();
         updateTuning();

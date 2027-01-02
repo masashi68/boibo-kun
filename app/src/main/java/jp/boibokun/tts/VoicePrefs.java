@@ -39,7 +39,7 @@ final class VoicePrefs {
         for (VoiceTuning.Item i : VoiceTuning.Item.values()) {
             t = t.with(i, p.getInt(i.key, i.standard));
         }
-        return t;
+        return t.withMix(MixPrefs.current(context));
     }
 
     static void setTuning(Context context, VoiceTuning tuning) {

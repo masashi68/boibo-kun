@@ -40,9 +40,13 @@ import java.util.Map;
  * 未ダウンロードの声は試聴でもダウンロードし、終わったら自動で試聴する
  * （選択は変えない）。進みぐあい・失敗・試聴中は、一覧をどこまで
  * 送っていても見える画面下の欄に出す。
+ *
+ * FOR_MIX を付けて開くと、声を混ぜる相手を選ぶ画面になる。混ぜてよい声だけを
+ * 出し、選んだら前の画面へ戻る。
  */
 public class VoiceSelectActivity extends BaseActivity {
     private static final String PREVIEW_TEXT = "こんにちは、読み上げのテストなのだ。";
+    static final String FOR_MIX = "forMix";
     /** 探した結果がこの人数以下なら、押さなくても声の一覧まで開く。 */
     private static final int AUTO_OPEN_MAX = 2;
 
@@ -67,6 +71,7 @@ public class VoiceSelectActivity extends BaseActivity {
     private static final class Download {
         VoiceCatalog.Entry entry;
         boolean selectAfter;
+        boolean forMix;
         boolean previewAfter;
         long done;
     }
@@ -77,6 +82,8 @@ public class VoiceSelectActivity extends BaseActivity {
     private static WeakReference<VoiceSelectActivity> screen = new WeakReference<>(null);
 
     private final List<Group> groups = new ArrayList<>();
+    /** 混ぜる相手を選んでいるか。 */
+    private boolean forMix;
     private ScrollView scroll;
     private EditText search;
     private Button searchClear;
@@ -102,11 +109,12 @@ public class VoiceSelectActivity extends BaseActivity {
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         screen = new WeakReference<>(this);
+        forMix = getIntent().getBooleanExtra(FOR_MIX, false);
         focusedEntry = download != null ? download.entry
-                : VoicePrefs.selectedEntry(this);
+                : current() != null ? current() : VoicePrefs.selectedEntry(this);
 
         LinearLayout root = Ui.column(this);
-        root.addView(Ui.header(this, "声を選ぶ", true));
+        root.addView(Ui.header(this, forMix ? "混ぜる相手を選ぶ" : "声を選ぶ", true));
         root.addView(searchBox(), Ui.matchWrap());
 
         LinearLayout list = Ui.column(this);
@@ -116,9 +124,13 @@ public class VoiceSelectActivity extends BaseActivity {
         notFound.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
         for (Map.Entry<String, List<VoiceCatalog.Entry>> e
                 : VoiceSearch.byCharacter().entrySet()) {
-            addGroup(list, e.getKey(), e.getValue());
+            List<VoiceCatalog.Entry> entries = e.getValue();
+            if (forMix) entries.removeIf(x -> !MixRules.allowed(
+                    VoicePrefs.selectedEntry(this), x));
+            if (!entries.isEmpty()) addGroup(list, e.getKey(), entries);
         }
-        Ui.note(list, "キャラを押すと声の一覧が開きます。声を押すとその声に変わり、"
+        Ui.note(list, "キャラを押すと声の一覧が開きます。声を押すと"
+                + (forMix ? "混ぜる相手になり、" : "その声に変わり、")
                 + "「試聴」なら変えずに聞けます。\n"
                 + "まだ入っていない声は、VOICEVOX公式の配布元からダウンロードします"
                 + "（1回 約58〜75MB。同じファイルに入っている声は一度で使えます）。");
@@ -138,6 +150,11 @@ public class VoiceSelectActivity extends BaseActivity {
                 }
             }
         });
+    }
+
+    /** いま選ばれている声。混ぜる相手をまだ選んでいなければ null。 */
+    private VoiceCatalog.Entry current() {
+        return forMix ? MixPrefs.partner(this) : VoicePrefs.selectedEntry(this);
     }
 
     // ---- 名前で探す ----
@@ -189,7 +206,8 @@ public class VoiceSelectActivity extends BaseActivity {
     private void applySearch() {
         String query = search.getText().toString();
         boolean all = VoiceSearch.normalize(query).isEmpty();
-        String selected = VoicePrefs.selectedEntry(this).character;
+        VoiceCatalog.Entry now = current();
+        String selected = now == null ? "" : now.character;
         int found = 0;
         for (Group g : groups) {
             boolean match = VoiceSearch.matches(g.character, query);
@@ -197,7 +215,7 @@ public class VoiceSelectActivity extends BaseActivity {
             if (match) found++;
         }
         for (Group g : groups) {
-            setOpen(g, all ? g.character.equals(selected)
+            setOpen(g, all ? g.character.equals(selected) || groups.size() == 1
                     : found <= AUTO_OPEN_MAX
                             && g.box.getVisibility() == View.VISIBLE);
         }
@@ -260,14 +278,15 @@ public class VoiceSelectActivity extends BaseActivity {
 
     /** 一覧と下の欄の文字を今の状態に合わせる（部品は作り直さない）。 */
     private void refresh() {
-        int selectedId = VoicePrefs.selectedEntry(this).styleId;
+        VoiceCatalog.Entry now = current();
+        int selectedId = now == null ? -1 : now.styleId;
         for (Group g : groups) {
             String using = null;
             for (VoiceCatalog.Entry e : g.entries) {
                 if (e.styleId == selectedId) using = e.styleName;
             }
             String sub = g.entries.size() + "種類の声"
-                    + (using == null ? "" : " ・ 使用中: " + using);
+                    + (using == null ? "" : " ・ " + usedWord() + ": " + using);
             g.head.setText(Ui.twoLines(this, g.character, sub));
             g.head.setContentDescription(g.character + "、" + sub
                     + (g.open ? "、開いています" : "、閉じています"));
@@ -280,16 +299,20 @@ public class VoiceSelectActivity extends BaseActivity {
 
     private void refreshRow(Row r, boolean selected) {
         String name = r.entry.character + " " + r.entry.styleName;
-        String state = selected ? "✓ 使用中"
+        String state = selected ? "✓ " + usedWord()
                 : isDownloading(r.entry) ? "ダウンロード中"
                 : VoicePrefs.isDownloaded(this, r.entry) ? null
                 : "ダウンロード " + megabytes(r.entry.sizeBytes) + "MB";
         r.select.setText(Ui.twoLines(this, r.entry.styleName, state));
         r.select.setTypeface(selected ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
         r.select.setContentDescription(name
-                + (selected ? "、使用中" : state == null ? "、選ぶ" : "、" + state));
+                + (selected ? "、" + usedWord() : state == null ? "、選ぶ" : "、" + state));
         r.preview.setText(previewLabel(r.entry));
         r.preview.setContentDescription(name + "、" + previewLabel(r.entry));
+    }
+
+    private String usedWord() {
+        return forMix ? "混ぜる相手" : "使用中";
     }
 
     private String previewLabel(VoiceCatalog.Entry e) {
@@ -340,7 +363,7 @@ public class VoiceSelectActivity extends BaseActivity {
     }
 
     private void refreshBar() {
-        VoiceCatalog.Entry selected = VoicePrefs.selectedEntry(this);
+        VoiceCatalog.Entry selected = current();
         String name = focusedEntry.character + " " + focusedEntry.styleName;
         barTitle.setText(name);
         String text = message;
@@ -348,8 +371,10 @@ public class VoiceSelectActivity extends BaseActivity {
             text = "ダウンロード中 " + megabytes(download.done) + " / "
                     + megabytes(download.entry.sizeBytes) + "MB";
         } else if (text == null) {
-            text = focusedEntry.styleId == selected.styleId ? "いま使っている声"
-                    : "使用中: " + selected.character + " " + selected.styleName;
+            text = selected == null ? "混ぜる相手をまだ選んでいません"
+                    : focusedEntry.styleId != selected.styleId ? usedWord() + ": "
+                            + selected.character + " " + selected.styleName
+                    : forMix ? "いま混ぜている相手" : "いま使っている声";
         }
         barStatus.setText(text);
         barStatus.setTextColor(getColor(download == null && messageIsError
@@ -430,8 +455,18 @@ public class VoiceSelectActivity extends BaseActivity {
     }
 
     private void selectVoice(VoiceCatalog.Entry entry) {
+        if (forMix) {
+            selectPartner(getApplicationContext(), entry);
+            finish();
+            return;
+        }
         select(getApplicationContext(), entry);
         say("この声に変えました。次に読む文から使います", false);
+    }
+
+    private static void selectPartner(Context app, VoiceCatalog.Entry entry) {
+        MixPrefs.setPartner(app, entry);
+        MixMaker.ensure(app);
     }
 
     /** 声を保存し、エンジンが起動済みなら先にモデルを読み込んでおく。 */
@@ -440,6 +475,8 @@ public class VoiceSelectActivity extends BaseActivity {
         new Thread(() -> {
             try {
                 VoicevoxEngine.get(app).ensureEntryLoaded(entry);
+                // 声を混ぜているなら、新しい組み合わせの準備を始める
+                MixMaker.ensure(app);
             } catch (Exception ex) {
                 MAIN.post(() -> tell(app, entry,
                         "この声を読み込めませんでした。別の声を選ぶか、"
@@ -480,6 +517,7 @@ public class VoiceSelectActivity extends BaseActivity {
         Download d = new Download();
         d.entry = entry;
         d.selectAfter = selectAfter;
+        d.forMix = forMix;
         d.previewAfter = previewAfter;
         download = d;
         focusedEntry = entry;
@@ -543,6 +581,13 @@ public class VoiceSelectActivity extends BaseActivity {
         if (failure != null) {
             tell(app, d.entry, "ダウンロードできませんでした。通信を確かめて、"
                     + "もう一度押してください。\n" + failure, true);
+            return;
+        }
+        if (d.selectAfter && d.forMix) {
+            selectPartner(app, d.entry);
+            tell(app, d.entry, "混ぜる相手にしました", false);
+            VoiceSelectActivity open = screen.get();
+            if (open != null && open.foreground && open.forMix) open.finish();
             return;
         }
         if (d.selectAfter) {

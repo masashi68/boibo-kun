@@ -5,6 +5,7 @@ import android.content.SharedPreferences;
 import android.util.Log;
 
 import java.io.BufferedReader;
+import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
@@ -223,7 +224,7 @@ final class VoicevoxEngine {
      */
     synchronized byte[] synthesizePcm(String text, int speechRate, int pitch,
                                       VoiceTuning tuning) throws Exception {
-        return synthesizePcmForEntry(text, speechRate, pitch, tuning, usableEntry());
+        return synthesize(text, speechRate, pitch, tuning, usableEntry(), true);
     }
 
     /**
@@ -246,6 +247,8 @@ final class VoicevoxEngine {
         private final VoiceCatalog.Entry entry;
         private final int chars;
         private final int rate;
+        /** もう1つの声を混ぜる処理。混ぜないなら null。 */
+        private MixFilter mixer;
         private long workNs;
 
         private Speech(AudioFeature feature, VoiceCatalog.Entry entry, int chars, int rate) {
@@ -263,10 +266,11 @@ final class VoicevoxEngine {
         long t0 = System.nanoTime();
         VoiceCatalog.Entry entry = usableEntry();
         ensureEntryLoaded(entry);
-        AudioFeature feature = synthesizer.createAudioFeature(
-                        createQuery(text, speechRate, pitch, tuning, entry), entry.styleId)
+        AudioQuery query = createQuery(text, speechRate, pitch, tuning, entry);
+        AudioFeature feature = synthesizer.createAudioFeature(query, entry.styleId)
                 .interrogativeUpspeak(tuning.upspeak).perform();
         Speech speech = new Speech(feature, entry, text.length(), speechRate);
+        speech.mixer = mixer(query, tuning, entry, speech.frames);
         speech.workNs = System.nanoTime() - t0;
         return speech;
     }
@@ -274,6 +278,7 @@ final class VoicevoxEngine {
     /**
      * from から to の手前までのフレームを PCM 16bit mono 24kHz にする。
      * つなげると、synthesizePcm で丸ごと作ったものと同じ音になる。
+     * 声を混ぜるときは、文の途中では MixFilter.DELAY だけ短く返り、最後にそろう。
      * かかった時間（ほかの読み上げの合成待ちは含まない）を pace に覚えさせる。
      */
     synchronized byte[] render(Speech speech, int from, int to, SpeechPace pace)
@@ -282,7 +287,9 @@ final class VoicevoxEngine {
         ensureEntryLoaded(speech.entry);
         long t0 = System.nanoTime();
         byte[] pcm = synthesizer.render(speech.feature.slice(from, to));
+        if (speech.mixer != null) pcm = speech.mixer.process(pcm, to == speech.frames);
         long ns = System.nanoTime() - t0;
+        lastReadNs = System.nanoTime();
         pace.record(to - from, ns / 1e6);
         speech.workNs += ns;
         if (to == speech.frames) {
@@ -300,6 +307,11 @@ final class VoicevoxEngine {
     synchronized byte[] synthesizePcmForEntry(String text, int speechRate, int pitch,
                                               VoiceTuning tuning,
                                               VoiceCatalog.Entry entry) throws Exception {
+        return synthesize(text, speechRate, pitch, tuning, entry, false);
+    }
+
+    private byte[] synthesize(String text, int speechRate, int pitch, VoiceTuning tuning,
+                              VoiceCatalog.Entry entry, boolean mix) throws Exception {
         long t0 = System.nanoTime();
         int styleId = entry.styleId;
         ensureEntryLoaded(entry);
@@ -307,6 +319,9 @@ final class VoicevoxEngine {
         byte[] wav = synthesizer.synthesis(query, styleId)
                 .interrogativeUpspeak(tuning.upspeak).perform();
         byte[] pcm = extractPcm(wav);
+        MixFilter mixer = !mix ? null : mixer(query, tuning, entry,
+                pcm.length / 2 / MixFilter.HOP);
+        if (mixer != null) pcm = mixer.process(pcm, true);
         recordSynth(text.length(), (System.nanoTime() - t0) / 1_000_000,
                 pcm.length / 2.0 / SAMPLE_RATE, speechRate);
         return pcm;
@@ -323,8 +338,76 @@ final class VoicevoxEngine {
         return query;
     }
 
+    // ---- 声を混ぜる（モーフィング） ----
+
+    /** この文に使う、もう1つの声を混ぜる処理。混ぜないなら null。 */
+    private MixFilter mixer(AudioQuery query, VoiceTuning tuning,
+                            VoiceCatalog.Entry entry, int frames) {
+        VoiceMix mix = tuning.mix;
+        if (mix == null || mix.percent == 0 || mix.baseStyleId != entry.styleId) {
+            return null;
+        }
+        MixProfile profile = MixPrefs.profile(appContext, mix);
+        if (profile == null) return null;
+        PhonemeFrames phonemes = PhonemeFrames.of(query, tuning.upspeak);
+        if (phonemes.length != frames) {
+            // 音の並びが合わないまま差を掛けると音が崩れる。元の声で読む
+            Log.w(TAG, "mix skipped: frames " + phonemes.length + " != " + frames);
+            return null;
+        }
+        return new MixFilter(profile.along(phonemes), mix.percent / 100.0, frames);
+    }
+
+    /** 混ぜる準備の例文。高さと長さは元の声のものを、両方の声で使う。 */
+    synchronized AudioQuery mixSampleQuery(String text, VoiceCatalog.Entry base)
+            throws Exception {
+        ensureEntryLoaded(base);
+        AudioQuery query = synthesizer.createAudioQuery(text, base.styleId);
+        query.outputSamplingRate = SAMPLE_RATE;
+        query.outputStereo = false;
+        return query;
+    }
+
+    /** 混ぜる準備の例文を音にする。ほかの読み上げが割り込めるよう、短く区切る。 */
+    byte[] mixSample(AudioQuery query, VoiceCatalog.Entry entry, Pause pause)
+            throws Exception {
+        AudioFeature feature;
+        pause.await();
+        synchronized (this) {
+            ensureEntryLoaded(entry);
+            feature = synthesizer.createAudioFeature(query, entry.styleId)
+                    .interrogativeUpspeak(true).perform();
+        }
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        int length = feature.length();
+        for (int from = 0; from < length; from += MIX_SAMPLE_FRAMES) {
+            pause.await();
+            synchronized (this) {
+                ensureEntryLoaded(entry);
+                out.write(synthesizer.render(feature.slice(
+                        from, Math.min(length, from + MIX_SAMPLE_FRAMES))));
+            }
+        }
+        return out.toByteArray();
+    }
+
+    /** 読み上げの邪魔をしない時まで待つ。やめるときは例外を投げる。 */
+    interface Pause {
+        void await() throws Exception;
+    }
+
+    private static final int MIX_SAMPLE_FRAMES = 64;
+
+    /** 最後に読み上げ用の声を作ってからの時間（ミリ秒）。 */
+    static long idleMs() {
+        return (System.nanoTime() - lastReadNs) / 1_000_000;
+    }
+
+    private static volatile long lastReadNs = System.nanoTime() - 60_000_000_000L;
+
     /** 診断用に、1文の合成の実績を残す。 */
     private void recordSynth(int chars, long synthMs, double audioSec, int speechRate) {
+        lastReadNs = System.nanoTime();
         double rtf = audioSec > 0 ? (synthMs / 1000.0) / audioSec : -1;
         lastSynthMs = synthMs;
         lastAudioSec = audioSec;
