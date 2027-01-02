@@ -1,6 +1,8 @@
 package jp.boibokun.tts;
 
 import android.app.Activity;
+import android.app.AlertDialog;
+import android.content.ActivityNotFoundException;
 import android.content.Context;
 import android.content.Intent;
 import android.content.res.ColorStateList;
@@ -10,6 +12,7 @@ import android.graphics.Typeface;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.RippleDrawable;
+import android.net.Uri;
 import android.os.Build;
 import android.provider.Settings;
 import android.text.SpannableStringBuilder;
@@ -26,6 +29,10 @@ import android.widget.ScrollView;
 import android.widget.Switch;
 import android.widget.TextView;
 import android.widget.Toast;
+
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
 
 /**
  * 画面の部品。どの画面も同じ見た目・同じ余白・同じ押しやすさにするため、
@@ -334,6 +341,34 @@ final class Ui {
             a.startActivity(intent);
         } catch (Exception e) {
             Toast.makeText(a, "設定を開けませんでした: " + e, Toast.LENGTH_LONG).show();
+        }
+    }
+
+    /** 同梱した物の出典と利用条件を、そのまま見せる。 */
+    static void notice(Activity a, String title, String asset) {
+        String text;
+        try (InputStream in = a.getAssets().open(asset)) {
+            ByteArrayOutputStream all = new ByteArrayOutputStream();
+            byte[] buf = new byte[8192];
+            int n;
+            while ((n = in.read(buf)) > 0) all.write(buf, 0, n);
+            text = all.toString("UTF-8");
+        } catch (IOException e) {
+            text = "表示できませんでした: " + e;
+        }
+        new AlertDialog.Builder(a)
+                .setTitle(title)
+                .setMessage(text)
+                .setPositiveButton("閉じる", null)
+                .show();
+    }
+
+    /** スマホのブラウザで開く。アプリ自身は通信しない。 */
+    static void openWeb(Activity a, String url) {
+        try {
+            a.startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url)));
+        } catch (ActivityNotFoundException e) {
+            Toast.makeText(a, "ページを開けるブラウザがありません", Toast.LENGTH_LONG).show();
         }
     }
 

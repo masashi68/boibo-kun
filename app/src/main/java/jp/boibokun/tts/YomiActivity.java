@@ -1,6 +1,5 @@
 package jp.boibokun.tts;
 
-import android.app.AlertDialog;
 import android.content.Intent;
 import android.os.Bundle;
 import android.text.InputType;
@@ -11,9 +10,6 @@ import android.widget.LinearLayout;
 import android.widget.Switch;
 import android.widget.TextView;
 
-import java.io.ByteArrayOutputStream;
-import java.io.IOException;
-import java.io.InputStream;
 import java.util.List;
 
 /** 読み間違いを直す画面。登録した言葉の一覧と、英単語の読み方、試し読み。 */
@@ -71,7 +67,8 @@ public class YomiActivity extends BaseActivity {
         voice = new YomiVoice(this, listen, "読み方を見て、聞いてみる");
 
         LinearLayout about = Ui.card(body, null);
-        Ui.link(about, "使っている辞書と利用条件", this::showLicenses);
+        String title = "使っている辞書と利用条件";
+        Ui.link(about, title, () -> Ui.notice(this, title, "yomi/NOTICE.txt"));
         update();
     }
 
@@ -128,24 +125,6 @@ public class YomiActivity extends BaseActivity {
                         : "読み: " + kana);
             });
         }
-    }
-
-    private void showLicenses() {
-        String text;
-        try (InputStream in = getAssets().open("yomi/NOTICE.txt")) {
-            ByteArrayOutputStream all = new ByteArrayOutputStream();
-            byte[] buf = new byte[8192];
-            int n;
-            while ((n = in.read(buf)) > 0) all.write(buf, 0, n);
-            text = all.toString("UTF-8");
-        } catch (IOException e) {
-            text = "表示できませんでした: " + e;
-        }
-        new AlertDialog.Builder(this)
-                .setTitle("使っている辞書と利用条件")
-                .setMessage(text)
-                .setPositiveButton("閉じる", null)
-                .show();
     }
 
     @Override

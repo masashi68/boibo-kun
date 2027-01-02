@@ -5,6 +5,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeMap;
 
 /** 画面に出す言葉と、キャラ検索のテスト（Androidの部品を使わない部分）。 */
 public class UiTest {
@@ -98,6 +99,25 @@ public class UiTest {
         }
     }
 
+    /** 名前では合わず、話し方で見つかる声。画面と同じ順に調べる。 */
+    static List<String> stylesOf(String query) {
+        List<String> out = new ArrayList<>();
+        if (query == null) return out;
+        for (Map.Entry<String, List<VoiceCatalog.Entry>> e
+                : VoiceSearch.byCharacter().entrySet()) {
+            if (VoiceSearch.matches(e.getKey(), query)) continue;
+            for (VoiceCatalog.Entry v : VoiceSearch.byStyle(e.getValue(), query)) {
+                out.add(v.character + ":" + v.styleName);
+            }
+        }
+        return out;
+    }
+
+    static void styles(String query, String expected) {
+        String got = String.join(", ", stylesOf(query));
+        check(got.equals(expected), "style search " + query + " -> " + got);
+    }
+
     public static void main(String[] args) {
         credits();
         // ---- いま読むか（全部の組み合わせ） ----
@@ -176,6 +196,87 @@ public class UiTest {
         found("いないキャラ");
         check(search("").size() == all.size() && search(" 　").size() == all.size()
                 && search(null).size() == all.size(), "search empty shows all");
+
+        // ---- 話し方で探す ----
+        // 漢字の入った話し方は、どれもひらがなの読みだけでも見つかる
+        for (VoiceCatalog.Entry e : VoiceCatalog.ENTRIES) {
+            String r = VoiceSearch.styleReading(VoiceSearch.normalize(e.styleName));
+            List<VoiceCatalog.Entry> one = new ArrayList<>();
+            one.add(e);
+            boolean ok = r.matches("[ぁ-ゖーa-z]+");
+            for (String q : new String[]{e.styleName, r,
+                    e.character + " " + e.styleName, e.character + "の" + r}) {
+                ok &= VoiceSearch.byStyle(one, q).size() == 1;
+            }
+            if (!ok) check(false, "style not found: " + e.character
+                    + " " + e.styleName + " " + r);
+        }
+        check(true, "every style found by its name, reading and character");
+        String sexy = "四国めたん:セクシー, ずんだもん:セクシー, 九州そら:セクシー, "
+                + "もち子さん:セクシー／あん子";
+        styles("セクシー", sexy);
+        styles("せくしー", sexy);
+        styles("ｾｸｼｰ", sexy);
+        styles("セクシ", sexy);
+        styles("ヒソヒソ", "四国めたん:ヒソヒソ, ずんだもん:ヒソヒソ, 中部つるぎ:ヒソヒソ");
+        styles("ツンツン", "四国めたん:ツンツン, ずんだもん:ツンツン, 九州そら:ツンツン");
+        String whisper = "四国めたん:ささやき, ずんだもん:ささやき, 九州そら:ささやき, "
+                + "満別花丸:ささやき, 青山龍星:囁き, ユーレイちゃん:ささやき, "
+                + "あんこもん:ささやき, 暁記ミタマ:ささやき";
+        styles("ささやき", whisper);
+        styles("囁き", whisper);
+        styles("よろこび", "玄野武宏:喜び, 青山龍星:喜び, もち子さん:喜び");
+        styles("悲しみ", "玄野武宏:悲しみ, 青山龍星:かなしみ, ユーレイちゃん:哀しみ, "
+                + "夜語トバリ:哀しみ, 暁記ミタマ:哀しみ");
+        styles("悲しい", "WhiteCUL:かなしい");
+        styles("いかり", "後鬼:人間（怒り）ver., もち子さん:怒り, 中部つるぎ:怒り, 暁記ミタマ:怒り");
+        // 名前と話し方の組。順番と空白の有無は問わない
+        for (String q : new String[]{"ずんだもん ささやき", "ずんだもん　ささやき",
+                "ささやき ずんだもん", "ずんだ ささ", "ずんだもんささやき",
+                "ささやきずんだもん", "ずんだもんのささやき", "ずんだもん の ささやき"}) {
+            styles(q, "ずんだもん:ささやき");
+        }
+        styles("めたん ヒソ", "四国めたん:ヒソヒソ");
+        styles("あおやま おこ", "");
+        styles("青山 ささやき", "青山龍星:囁き");
+        styles("ずんだもん いかり", "");
+        styles("", "");
+        styles(null, "");
+        styles("、。", "");
+        // 名前だけで探したときは、ほかのキャラの声が混ざらない
+        for (String c : all.keySet()) {
+            List<String> got = stylesOf(c);
+            got.addAll(stylesOf(VoiceSearch.readingOf(c)));
+            if (!got.isEmpty()) check(false, "name search shows others: " + c + " " + got);
+        }
+        check(true, "name search shows only that character");
+
+        // ---- 頭文字のアイコン ----
+        check(FaceInitial.of("もち子さん").equals("も") && FaceInitial.of("†聖騎士 紅桜†").equals("聖")
+                && FaceInitial.of("WhiteCUL").equals("W") && FaceInitial.of("女声3").equals("女3")
+                && FaceInitial.of("小夜/SAYO").equals("小"), "face initial");
+        Set<String> faces = new HashSet<>();
+        for (String c : all.keySet()) {
+            FaceInitial.Tone tone = FaceInitial.toneOf(c);
+            if (tone != null && !faces.add(FaceInitial.of(c) + tone)) {
+                check(false, "face not distinct: " + c);
+            }
+        }
+        check(faces.size() == 43, "every initial differs from the others: " + faces.size());
+
+        // ---- 公式ページと、絵を出していない理由 ----
+        Map<String, Integer> notes = new TreeMap<>();
+        for (String c : all.keySet()) {
+            String url = OfficialPage.urlOf(c);
+            if (url == null || !url.matches("https://[a-z0-9.-]+/[!-~]*")) {
+                check(false, "bad official page: " + c + " " + url);
+            }
+            notes.merge(("" + OfficialPage.noteOf(c)).split("。")[0], 1, Integer::sum);
+        }
+        check(OfficialPage.urlOf("いないキャラ") == null, "every character has an https page");
+        check(notes.toString().equals("{null=10, この声にはキャラの絵がありません=9, "
+                + "公式の絵を使ってよいか、確認できていません=21, 規約により、公式の絵は使えません=13}"),
+                "reasons for no picture: " + notes);
         System.out.println("ALL PASS (ui)");
     }
 }

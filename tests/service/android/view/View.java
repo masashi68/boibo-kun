@@ -8,4 +8,5 @@ public class View {
     public void setOnClickListener(OnClickListener l) {}
     public void setOnTouchListener(OnTouchListener l) {}
     public void setBackground(Drawable d) {}
+    public void setContentDescription(CharSequence s) {}
 }

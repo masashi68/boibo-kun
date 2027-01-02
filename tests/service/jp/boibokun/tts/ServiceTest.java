@@ -2431,6 +2431,50 @@ public class ServiceTest {
         check(said().contains("(^^)😊"), "muse text is unchanged: " + spoken());
     }
 
+    // v0.6.30: 画面の端の丸は、いまの声のキャラの顔。輪だけが読み上げで変わる
+    static void readingMarkShowsVoice() throws Exception {
+        ReadingMark.last = null;
+        freshService();
+        ReadingMark mark = ReadingMark.last;
+        check(mark != null && mark.character().equals("ずんだもん") && !mark.reading(),
+                "mark shows the face of the voice, waiting");
+        ReadingMark.CHANGES.clear();
+        int loads = FaceIcon.loads;
+        museChatScreen(new String[][]{
+                {"過去の返信なのだ。これは既読登録だけされるはずなのだ。", "0"}});
+        settle(2000);
+        museChatScreen(new String[][]{
+                {"過去の返信なのだ。これは既読登録だけされるはずなのだ。", "0"},
+                {"お願いします", "1"},
+                {"できたよ〜", "0"}});
+        settle(3000);
+        check(countSpoken("できたよ〜") == 1
+                        && ReadingMark.CHANGES.equals(Arrays.asList("読み上げ中", "待機")),
+                "mark ring follows reading: " + ReadingMark.CHANGES);
+        check(FaceIcon.loads == loads, "no picture is loaded while reading");
+
+        SharedPreferences voice = SharedPreferences.get("voice");
+        voice.edit().putInt("styleId", 2).apply();
+        check(ReadingMark.last == mark && mark.character().equals("四国めたん"),
+                "mark follows a changed voice");
+
+        SelectionReadService.setOwnScreenShown(true);
+        settle(0);
+        loads = FaceIcon.loads;
+        voice.edit().putInt("styleId", 3).apply();
+        check(FaceIcon.loads == loads, "no mark over our own screens");
+        SelectionReadService.setOwnScreenShown(false);
+        settle(0);
+        check(ReadingMark.last != mark && ReadingMark.last.character().equals("ずんだもん")
+                        && !ReadingMark.last.reading(),
+                "mark returns with the voice chosen in the app");
+
+        service.onUnbind(null);
+        loads = FaceIcon.loads;
+        voice.edit().putInt("styleId", 2).apply();
+        check(FaceIcon.loads == loads, "stopped service ignores voice changes");
+    }
+
     public static void main(String[] args) throws Exception {
         callTest(15000);
         callTest(40000);
@@ -2502,6 +2546,7 @@ public class ServiceTest {
         lineFacesAndEmoji();
         lineFaceKeepsSpeed();
         museKeepsFaces();
+        readingMarkShowsVoice();
         System.out.println("ALL PASS (service)");
     }
 }

@@ -9,11 +9,9 @@ import android.app.PendingIntent;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
-import android.graphics.Color;
 import android.graphics.PixelFormat;
 import android.graphics.Rect;
-import android.graphics.Typeface;
-import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.Drawable;
 import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
@@ -21,12 +19,12 @@ import android.provider.Settings;
 import android.util.Log;
 import android.view.Gravity;
 import android.view.MotionEvent;
+import android.view.View;
 import android.view.WindowManager;
 import android.view.accessibility.AccessibilityEvent;
 import android.view.accessibility.AccessibilityNodeInfo;
 import android.view.accessibility.AccessibilityWindowInfo;
 import android.widget.Button;
-import android.widget.TextView;
 
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
@@ -94,8 +92,8 @@ public class SelectionReadService extends AccessibilityService {
     static final String AUTO_OWN_KEY = "muse_auto_read_own";   // 自分の文章も読む（既定オフ）
     // LINE本文を診断ログに残すか（既定オフ。オフなら文字数と判定理由だけ）
     static final String DIAG_LINE_BODY_KEY = "diag_line_body";
-    // 状態インジケータ（画面端の小さな「読」丸）。サービス有効時のみ出るので、
-    // 消えていたらオフと分かる。再生中はオレンジになる。既定オン。
+    // 状態インジケータ（画面端の、いまの声のキャラの丸）。サービス有効時のみ
+    // 出るので、消えていたらオフと分かる。再生中は輪がオレンジになる。既定オン。
     static final String INDICATOR_KEY = "status_indicator";
     static final String INDICATOR_X_KEY = "status_indicator_x"; // px、左端から
     static final String INDICATOR_Y_KEY = "status_indicator_y"; // px、上端から
@@ -268,7 +266,8 @@ public class SelectionReadService extends AccessibilityService {
     private WindowManager windowManager;
     private Button button;
     private WindowManager.LayoutParams params;
-    private TextView indicator;
+    private View indicator;
+    private ReadingMark indicatorMark;
     private WindowManager.LayoutParams indicatorParams;
     private String selectedText;
     private TextPlayer player;
@@ -961,6 +960,7 @@ public class SelectionReadService extends AccessibilityService {
         // スイッチ／対象パッケージ変更を検知し、その時点の表示を即時に既読登録する
         // （デバウンス待ちの間に来た新規返信まで既読化しないため）
         prefsListener = (prefs, key) -> {
+            if (VoicePrefs.STYLE_KEY.equals(key)) updateIndicatorFace();
             if (INDICATOR_KEY.equals(key)) {
                 if (isIndicatorEnabled()) {
                     showIndicator();
@@ -1001,6 +1001,7 @@ public class SelectionReadService extends AccessibilityService {
         };
         getSharedPreferences(AUTO_PREFS, MODE_PRIVATE)
                 .registerOnSharedPreferenceChangeListener(prefsListener);
+        VoicePrefs.prefs(this).registerOnSharedPreferenceChangeListener(prefsListener);
         if (isAutoEnabled()) {
             ensurePeriodic();
             warmUpEngine();
@@ -6021,9 +6022,9 @@ public class SelectionReadService extends AccessibilityService {
         return null;
     }
 
-    // ---- 状態インジケータ（画面端の小さな「読」丸） ----
+    // ---- 状態インジケータ（画面端の、いまの声のキャラの丸） ----
     // サービス有効時のみ表示されるので、消えていたらオフと分かる。
-    // 待機中は緑、再生中はオレンジ。ドラッグで移動でき位置を覚える。
+    // 輪が待機中は緑、再生中はオレンジ。ドラッグで移動でき位置を覚える。
     // タップでメイン画面を開く。既存の「読む/止める」ボタン（右端）と
     // 干渉しないよう初期位置は左端に置く。
 
@@ -6053,13 +6054,12 @@ public class SelectionReadService extends AccessibilityService {
             return;
         }
         float density = getResources().getDisplayMetrics().density;
-        int size = (int) (32 * density);
-        TextView view = new TextView(this);
-        view.setText("読");
-        view.setTextColor(Color.WHITE);
-        view.setTextSize(14);
-        view.setTypeface(Typeface.DEFAULT_BOLD);
-        view.setGravity(Gravity.CENTER);
+        int size = (int) (ReadingMark.SIZE_DP * density);
+        View view = new View(this);
+        view.setContentDescription("読み上げボイボ君を開く");
+        // 顔の絵は、丸を出すときと声を変えたときだけ読み込む（読み始めを遅らせない）
+        indicatorMark = new ReadingMark(density, indicatorFace());
+        view.setBackground(indicatorMark);
         android.content.SharedPreferences prefs =
                 getSharedPreferences(AUTO_PREFS, MODE_PRIVATE);
         indicatorParams = new WindowManager.LayoutParams(
@@ -6092,22 +6092,22 @@ public class SelectionReadService extends AccessibilityService {
         }
     }
 
-    /** 再生状態に合わせてインジケータの色を変える（待機=緑、再生中=オレンジ）。 */
+    /** 再生状態に合わせて輪の色を変える（待機=緑、再生中=オレンジ）。 */
     private void updateIndicator() {
         if (indicator == null) return;
-        boolean playing = player != null && player.isPlaying();
-        GradientDrawable bg = new GradientDrawable();
-        bg.setShape(GradientDrawable.OVAL);
-        bg.setColor(playing
-                ? Color.argb(220, 240, 140, 20)
-                : Color.argb(200, 46, 158, 59));
-        bg.setStroke((int) (1.5f * getResources().getDisplayMetrics().density),
-                Color.argb(180, 255, 255, 255));
-        indicator.setBackground(bg);
+        indicatorMark.setReading(player != null && player.isPlaying());
+    }
+
+    private void updateIndicatorFace() {
+        if (indicator != null) indicatorMark.setFace(indicatorFace());
+    }
+
+    private Drawable indicatorFace() {
+        return FaceIcon.of(this, VoicePrefs.selectedEntry(this).character);
     }
 
     /** インジケータのドラッグ移動（タップと判別。タップはメイン画面を開く）。 */
-    private void installIndicatorDrag(TextView view) {
+    private void installIndicatorDrag(View view) {
         final int[] start = new int[4]; // params.x, params.y, rawX, rawY
         final boolean[] dragged = {false};
         view.setOnTouchListener((v, ev) -> {
@@ -6271,6 +6271,8 @@ public class SelectionReadService extends AccessibilityService {
         if (isAutoEnabled()) notifyServiceOff(this);
         if (prefsListener != null) {
             getSharedPreferences(AUTO_PREFS, MODE_PRIVATE)
+                    .unregisterOnSharedPreferenceChangeListener(prefsListener);
+            VoicePrefs.prefs(this)
                     .unregisterOnSharedPreferenceChangeListener(prefsListener);
             prefsListener = null;
         }

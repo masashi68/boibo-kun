@@ -3,6 +3,7 @@ package jp.boibokun.tts;
 import android.app.Activity;
 import android.content.Context;
 import android.graphics.Typeface;
+import android.graphics.drawable.Drawable;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
@@ -30,12 +31,14 @@ import java.lang.ref.WeakReference;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.util.ArrayList;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 
 /**
- * 声の選択画面。キャラの名前で探し、キャラを開いて、その中から声を選ぶ。
+ * 声の選択画面。キャラの名前か話し方（「セクシー」など）で探し、キャラを開いて、
+ * その中から声を選ぶ。話し方で見つけたときは、合う声だけを開いて見せる。
  * 声の行を押す=選択、右の「試聴」=選択を変えずにその声でサンプル再生。
  * 未ダウンロードの声は試聴でもダウンロードし、終わったら自動で試聴する
  * （選択は変えない）。進みぐあい・失敗・試聴中は、一覧をどこまで
@@ -49,20 +52,29 @@ public class VoiceSelectActivity extends BaseActivity {
     static final String FOR_MIX = "forMix";
     /** 探した結果がこの人数以下なら、押さなくても声の一覧まで開く。 */
     private static final int AUTO_OPEN_MAX = 2;
+    /** 話し方で探したときは、合う声がこの数以下なら、全員分を開く。 */
+    private static final int AUTO_OPEN_VOICES = 20;
 
-    /** 1キャラ分の見出しと声の一覧。声の行は初めて開いたときに作る。 */
+    /** 1キャラ分の見出しと声の一覧。声の行は初めて見せるときに作る。 */
     private static final class Group {
         String character;
         List<VoiceCatalog.Entry> entries;
+        /** 話し方で見つけた声。そのキャラの声を全部見せるときは null。 */
+        List<VoiceCatalog.Entry> hits;
         LinearLayout box;
         Button head;
+        Drawable face;
         LinearLayout styles;
+        /** 話し方に合わない残りの声も見せるボタン。 */
+        Button more;
+        boolean opened;
         boolean open;
-        final List<Row> rows = new ArrayList<>();
+        final Map<VoiceCatalog.Entry, Row> rows = new IdentityHashMap<>();
     }
 
     private static final class Row {
         VoiceCatalog.Entry entry;
+        View box;
         Button select;
         Button preview;
     }
@@ -132,8 +144,15 @@ public class VoiceSelectActivity extends BaseActivity {
         Ui.note(list, "キャラを押すと声の一覧が開きます。声を押すと"
                 + (forMix ? "混ぜる相手になり、" : "その声に変わり、")
                 + "「試聴」なら変えずに聞けます。\n"
+                + "上の欄では「セクシー」「ささやき」のような話し方でも探せます。"
+                + "「ずんだもん ささやき」のように、名前と続けても探せます。\n"
                 + "まだ入っていない声は、VOICEVOX公式の配布元からダウンロードします"
                 + "（1回 約58〜75MB。同じファイルに入っている声は一度で使えます）。");
+        String about = "顔の絵の出典と利用条件";
+        Button faces = Ui.rowButton(this, about);
+        faces.setTextColor(getColor(R.color.accent));
+        faces.setOnClickListener(v -> Ui.notice(this, about, "faces/NOTICE.txt"));
+        list.addView(faces, Ui.matchWrap());
         scroll = new ScrollView(this);
         scroll.addView(list, Ui.matchWrap());
         root.addView(scroll, new LinearLayout.LayoutParams(
@@ -157,7 +176,7 @@ public class VoiceSelectActivity extends BaseActivity {
         return forMix ? MixPrefs.partner(this) : VoicePrefs.selectedEntry(this);
     }
 
-    // ---- 名前で探す ----
+    // ---- 名前と話し方で探す ----
 
     private View searchBox() {
         LinearLayout box = new LinearLayout(this);
@@ -165,7 +184,7 @@ public class VoiceSelectActivity extends BaseActivity {
         box.setGravity(Gravity.CENTER_VERTICAL);
         box.setPadding(Ui.dp(this, 12), 0, Ui.dp(this, 12), Ui.dp(this, 8));
         search = new EditText(this);
-        search.setHint("キャラの名前で探す（ひらがなも可）");
+        search.setHint("名前や話し方で探す（ひらがなも可）");
         search.setTextSize(16);
         search.setSingleLine(true);
         search.setInputType(InputType.TYPE_CLASS_TEXT
@@ -189,7 +208,7 @@ public class VoiceSelectActivity extends BaseActivity {
         box.addView(search, new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         searchClear = Ui.button(this, "消す", R.color.soft, R.color.accent);
-        searchClear.setContentDescription("探す名前を消す");
+        searchClear.setContentDescription("探す言葉を消す");
         searchClear.setOnClickListener(v -> search.setText(""));
         box.addView(searchClear);
         return box;
@@ -202,28 +221,43 @@ public class VoiceSelectActivity extends BaseActivity {
         search.clearFocus();
     }
 
-    /** 名前に合うキャラだけを出す。空なら全部を出し、使用中のキャラを開く。 */
+    /**
+     * 名前か話し方に合うキャラだけを出す。空なら全部を出し、使用中のキャラを開く。
+     * 名前で合えばそのキャラの声を全部、話し方で合えば合う声だけを見せる。
+     */
     private void applySearch() {
         String query = search.getText().toString();
         boolean all = VoiceSearch.normalize(query).isEmpty();
         VoiceCatalog.Entry now = current();
         String selected = now == null ? "" : now.character;
         int found = 0;
+        int voices = 0;
+        List<Group> byStyle = new ArrayList<>();
         for (Group g : groups) {
-            boolean match = VoiceSearch.matches(g.character, query);
-            g.box.setVisibility(match ? View.VISIBLE : View.GONE);
-            if (match) found++;
+            boolean byName = VoiceSearch.matches(g.character, query);
+            List<VoiceCatalog.Entry> hits = byName ? g.entries
+                    : VoiceSearch.byStyle(g.entries, query);
+            g.hits = hits.size() == g.entries.size() ? null : hits;
+            g.box.setVisibility(hits.isEmpty() ? View.GONE : View.VISIBLE);
+            if (hits.isEmpty()) continue;
+            found++;
+            if (!byName) {
+                byStyle.add(g);
+                voices += hits.size();
+            }
         }
         for (Group g : groups) {
             setOpen(g, all ? g.character.equals(selected) || groups.size() == 1
-                    : found <= AUTO_OPEN_MAX
-                            && g.box.getVisibility() == View.VISIBLE);
+                    : g.box.getVisibility() == View.VISIBLE
+                            && (found <= AUTO_OPEN_MAX || voices <= AUTO_OPEN_VOICES
+                                    && byStyle.contains(g)));
         }
         searchClear.setVisibility(query.isEmpty() ? View.GONE : View.VISIBLE);
         notFound.setVisibility(found == 0 ? View.VISIBLE : View.GONE);
         if (found == 0) {
-            notFound.setText("「" + query.trim() + "」に合うキャラは見つかりません。"
-                    + "名前の一部だけでも探せます。");
+            notFound.setText("「" + query.trim() + "」に合う"
+                    + (forMix ? "、混ぜられる声は" : "声は") + "見つかりません。"
+                    + "キャラの名前や話し方の一部だけでも探せます。");
         }
         refresh();
     }
@@ -239,6 +273,8 @@ public class VoiceSelectActivity extends BaseActivity {
         g.box.setBackground(Ui.round(getColor(R.color.card), Ui.dp(this, 16)));
         g.box.setClipToOutline(true);
         g.head = Ui.rowButton(this, character);
+        g.head.setCompoundDrawablePadding(Ui.dp(this, 12));
+        g.face = FaceIcon.forRow(this, character);
         g.head.setOnClickListener(v -> {
             setOpen(g, !g.open);
             refresh();
@@ -255,25 +291,69 @@ public class VoiceSelectActivity extends BaseActivity {
     private void setOpen(Group g, boolean open) {
         g.open = open;
         g.styles.setVisibility(open ? View.VISIBLE : View.GONE);
-        if (!open || !g.rows.isEmpty()) return;
+        if (!open) return;
+        if (!g.opened) addPageLink(g);
+        g.opened = true;
+        int at = 0;
         for (VoiceCatalog.Entry e : g.entries) {
-            Ui.divider(g.styles);
-            LinearLayout line = new LinearLayout(this);
-            line.setOrientation(LinearLayout.HORIZONTAL);
-            line.setGravity(Gravity.CENTER_VERTICAL);
-            line.setPadding(0, 0, Ui.dp(this, 12), 0);
-            Row r = new Row();
-            r.entry = e;
-            r.select = Ui.rowButton(this, e.styleName);
-            r.select.setOnClickListener(v -> onVoiceClicked(e));
-            line.addView(r.select, new LinearLayout.LayoutParams(
-                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-            r.preview = Ui.button(this, "試聴", R.color.soft, R.color.accent);
-            r.preview.setOnClickListener(v -> onPreviewClicked(e));
-            line.addView(r.preview);
-            g.styles.addView(line, Ui.matchWrap());
-            g.rows.add(r);
+            boolean show = g.hits == null || g.hits.contains(e);
+            Row r = g.rows.get(e);
+            if (r == null && show) {
+                r = newRow(e);
+                g.styles.addView(r.box, at, Ui.matchWrap());
+                g.rows.put(e, r);
+            }
+            if (r == null) continue;
+            r.box.setVisibility(show ? View.VISIBLE : View.GONE);
+            at++;
         }
+        if (g.more == null && g.hits != null) {
+            g.more = Ui.rowButton(this, "");
+            g.more.setTextColor(getColor(R.color.accent));
+            g.more.setOnClickListener(v -> {
+                g.hits = null;
+                setOpen(g, true);
+                refresh();
+            });
+            g.styles.addView(g.more, g.rows.size(), Ui.matchWrap());
+        }
+        if (g.more != null) {
+            g.more.setVisibility(g.hits == null ? View.GONE : View.VISIBLE);
+        }
+    }
+
+    /** そのキャラの最後の行。公式ページと、公式の絵を出していない理由。 */
+    private void addPageLink(Group g) {
+        String url = OfficialPage.urlOf(g.character);
+        if (url == null) return;
+        LinearLayout box = Ui.column(this);
+        Ui.divider(box);
+        String note = OfficialPage.noteOf(g.character);
+        Ui.link(box, Ui.twoLines(this, "公式ページを見る",
+                note != null ? note : "スマホのブラウザで開きます"),
+                () -> Ui.openWeb(this, url));
+        g.styles.addView(box, Ui.matchWrap());
+    }
+
+    private Row newRow(VoiceCatalog.Entry e) {
+        LinearLayout box = Ui.column(this);
+        Ui.divider(box);
+        LinearLayout line = new LinearLayout(this);
+        line.setOrientation(LinearLayout.HORIZONTAL);
+        line.setGravity(Gravity.CENTER_VERTICAL);
+        line.setPadding(0, 0, Ui.dp(this, 12), 0);
+        Row r = new Row();
+        r.entry = e;
+        r.box = box;
+        r.select = Ui.rowButton(this, e.styleName);
+        r.select.setOnClickListener(v -> onVoiceClicked(e));
+        line.addView(r.select, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        r.preview = Ui.button(this, "試聴", R.color.soft, R.color.accent);
+        r.preview.setOnClickListener(v -> onPreviewClicked(e));
+        line.addView(r.preview);
+        box.addView(line, Ui.matchWrap());
+        return r;
     }
 
     /** 一覧と下の欄の文字を今の状態に合わせる（部品は作り直さない）。 */
@@ -285,14 +365,22 @@ public class VoiceSelectActivity extends BaseActivity {
             for (VoiceCatalog.Entry e : g.entries) {
                 if (e.styleId == selectedId) using = e.styleName;
             }
-            String sub = g.entries.size() + "種類の声"
-                    + (using == null ? "" : " ・ " + usedWord() + ": " + using);
+            String sub = g.hits != null ? "合う声 " + g.hits.size() + "種類（全"
+                            + g.entries.size() + "種類）"
+                    : g.entries.size() + "種類の声"
+                            + (using == null ? "" : " ・ " + usedWord() + ": " + using);
             g.head.setText(Ui.twoLines(this, g.character, sub));
             g.head.setContentDescription(g.character + "、" + sub
                     + (g.open ? "、開いています" : "、閉じています"));
-            g.head.setCompoundDrawablesRelativeWithIntrinsicBounds(null, null,
-                    getDrawable(g.open ? R.drawable.ic_close : R.drawable.ic_open), null);
-            for (Row r : g.rows) refreshRow(r, r.entry.styleId == selectedId);
+            Drawable arrow = getDrawable(g.open ? R.drawable.ic_close : R.drawable.ic_open);
+            arrow.setBounds(0, 0, arrow.getIntrinsicWidth(), arrow.getIntrinsicHeight());
+            g.head.setCompoundDrawablesRelative(g.face, null, arrow, null);
+            if (g.more != null && g.hits != null) {
+                g.more.setText("ほかの" + (g.entries.size() - g.hits.size())
+                        + "種類の声も見る");
+                g.more.setContentDescription(g.character + "の" + g.more.getText());
+            }
+            for (Row r : g.rows.values()) refreshRow(r, r.entry.styleId == selectedId);
         }
         refreshBar();
     }

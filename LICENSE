@@ -26,4 +26,7 @@ Note: This license covers only the original source code in this repository.
 VOICEVOX CORE, the VOICEVOX voice models (.vvm), ONNX Runtime, and the
 OpenJTalk dictionary are third-party components obtained separately by
 setup-deps.sh and are governed by their own licenses and terms of use.
+The character face images (app/src/main/res/drawable-nodpi/face_*.webp) are
+also not covered by this license. They belong to their respective owners; see
+app/src/main/assets/faces/NOTICE.txt.
 See README.md for details.

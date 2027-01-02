@@ -167,6 +167,7 @@ public class MainActivity extends BaseActivity {
     private void addVoiceAndSpeed(LinearLayout body) {
         LinearLayout card = Ui.card(body, "声と速さ");
         voiceRow = Ui.link(card, "", () -> openPage(VoiceSelectActivity.class));
+        voiceRow.setCompoundDrawablePadding(Ui.dp(this, 12));
         Ui.divider(card);
 
         speed = new StepSlider(card, "速さ", "読み上げの速さ",
@@ -193,7 +194,9 @@ public class MainActivity extends BaseActivity {
     private void updateVoice() {
         VoiceCatalog.Entry e = VoicePrefs.selectedEntry(this);
         voiceRow.setText(Ui.twoLines(this, "声: " + e.character + " " + e.styleName,
-                "キャラの名前で探して選べます"));
+                "名前や話し方で探して選べます"));
+        voiceRow.setCompoundDrawablesRelative(FaceIcon.forRow(this, e.character), null,
+                voiceRow.getCompoundDrawablesRelative()[2], null);
         VoiceCatalog.Entry partner = MixPrefs.isOn(this) ? MixPrefs.partner(this) : null;
         mixRow.setText(Ui.twoLines(this, "声を混ぜる: "
                         + (partner != null ? partner.character + " " + partner.styleName
@@ -229,7 +232,7 @@ public class MainActivity extends BaseActivity {
                 () -> openPage(SetupActivity.class));
         Ui.divider(card);
         Ui.link(card, Ui.twoLines(this, "詳しい設定",
-                        "自分の文章も読む、「読」の丸など"),
+                        "自分の文章も読む、画面の端の丸など"),
                 () -> openPage(DetailSettingsActivity.class));
     }
 

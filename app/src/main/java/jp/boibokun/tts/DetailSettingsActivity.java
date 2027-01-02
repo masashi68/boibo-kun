@@ -26,9 +26,9 @@ public class DetailSettingsActivity extends BaseActivity {
                 "自分の文章も読む", "オフなら、相手の文章だけ読みます");
         Ui.divider(basic);
         prefSwitch(basic, prefs, SelectionReadService.INDICATOR_KEY, true,
-                "画面の端に「読」の丸を出す",
-                "緑は待機中、オレンジは読み上げ中。このアプリを開いている間は"
-                        + "出ません");
+                "画面の端にキャラの丸を出す",
+                "いまの声のキャラのアイコンです。輪が緑なら待機中、オレンジなら"
+                        + "読み上げ中。このアプリを開いている間は出ません");
 
         LinearLayout seen = Ui.card(body, "既読履歴");
         seenCount = Ui.text(seen, "");

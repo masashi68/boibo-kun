@@ -18,4 +18,25 @@
     <color name="idle_ink">#2B302A</color>
     <color name="warn_bg">#FFE0DB</color>
     <color name="warn_ink">#8A1A10</color>
+
+    <!-- 頭文字の丸いアイコンの地の色（昼夜共通）。並びは FaceInitial.Tone と同じ。
+         上に置く文字（白か濃い色の、見やすいほう）との比は 4.5:1 以上、
+         夜のカードの色との比は 3:1 以上にする -->
+    <array name="face_colors">
+        <item>#FE85A4</item> <!-- PINK 桃色 -->
+        <item>#D73246</item> <!-- RED 赤 -->
+        <item>#D63906</item> <!-- VERMILION 朱色 -->
+        <item>#FC8C45</item> <!-- DEEP_ORANGE 濃いオレンジ -->
+        <item>#FEA92F</item> <!-- ORANGE オレンジ -->
+        <item>#A8D832</item> <!-- YELLOW_GREEN 黄緑 -->
+        <item>#05853C</item> <!-- GREEN 緑 -->
+        <item>#048272</item> <!-- TEAL 青緑 -->
+        <item>#057CA4</item> <!-- SKY 水色 -->
+        <item>#3373CA</item> <!-- BLUE 青 -->
+        <item>#7066CB</item> <!-- INDIGO 青紫 -->
+        <item>#9F57AF</item> <!-- PURPLE 紫 -->
+        <item>#C44085</item> <!-- MAGENTA 赤紫 -->
+        <item>#976C07</item> <!-- BROWN 茶色 -->
+        <item>#777701</item> <!-- OLIVE 深い黄緑 -->
+    </array>
 </resources>

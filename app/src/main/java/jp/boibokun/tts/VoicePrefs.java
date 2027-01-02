@@ -8,6 +8,7 @@ import java.io.File;
 /** 選択中の声（キャラクター/スタイル）・読み上げ速度・声の調整の永続化、モデル配置。 */
 final class VoicePrefs {
     private static final String PREFS = "voice";
+    static final String STYLE_KEY = "styleId";
     static final int DEFAULT_STYLE_ID = 3; // ずんだもん ノーマル（同梱 0.vvm）
 
     // 読み上げ速度（%）。自動読み上げ・常駐選択読み上げ・PROCESS_TEXT/共有・
@@ -58,7 +59,7 @@ final class VoicePrefs {
     }
 
     static int selectedStyleId(Context context) {
-        return prefs(context).getInt("styleId", DEFAULT_STYLE_ID);
+        return prefs(context).getInt(STYLE_KEY, DEFAULT_STYLE_ID);
     }
 
     static VoiceCatalog.Entry selectedEntry(Context context) {
@@ -68,7 +69,7 @@ final class VoicePrefs {
 
     static void select(Context context, VoiceCatalog.Entry entry) {
         prefs(context).edit()
-                .putInt("styleId", entry.styleId)
+                .putInt(STYLE_KEY, entry.styleId)
                 .putString("character", entry.character)
                 .putString("styleName", entry.styleName)
                 .putString("file", entry.file)

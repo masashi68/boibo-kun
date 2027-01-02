@@ -2,14 +2,15 @@ package jp.boibokun.tts;
 
 import java.text.Normalizer;
 import java.util.ArrayList;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 
 /**
- * 声をキャラごとにまとめ、名前で探す。
- * 漢字・カタカナ・英字の名前も、ひらがなの読みで見つかるようにする。
+ * 声をキャラごとにまとめ、名前と話し方（「セクシー」「ささやき」など）で探す。
+ * 漢字・カタカナ・英字の名前と話し方も、ひらがなの読みで見つかるようにする。
  * Androidの部品を使わないので、tests/ui で確かめられる。
  */
 final class VoiceSearch {
@@ -72,6 +73,96 @@ final class VoiceSearch {
             {"男声3", "だんせい3"},
     };
 
+    /**
+     * 話し方に出てくる漢字の言葉の読み。探す言葉と話し方の両方をこの読みに
+     * そろえて比べるので、「ささやき」で「囁き」も、「悲しみ」で「かなしみ」も
+     * 見つかる。下の段は、話し方ではかなで書かれている言葉の漢字。
+     */
+    private static final String[][] STYLE_WORDS = {
+            {"読み聞かせ", "よみきかせ"},
+            {"ぶりっ子", "ぶりっこ"},
+            {"第二形態", "だいにけいたい"},
+            {"内緒話", "ないしょばなし"},
+            {"人見知り", "ひとみしり"},
+            {"低血圧", "ていけつあつ"},
+            {"実況風", "じっきょうふう"},
+            {"不機嫌", "ふきげん"},
+            {"あん子", "あんこ"},
+            {"明るい", "あかるい"},
+            {"悲しみ", "かなしみ"},
+            {"哀しみ", "かなしみ"},
+            {"人間", "にんげん"},
+            {"喜び", "よろこび"},
+            {"怒り", "いかり"},
+            {"泣き", "なき"},
+            {"囁き", "ささやき"},
+            {"呆れ", "あきれ"},
+            {"甘々", "あまあま"},
+            {"楽々", "らくらく"},
+            {"恐怖", "きょうふ"},
+            {"元気", "げんき"},
+            {"熱血", "ねっけつ"},
+            {"覚醒", "かくせい"},
+            {"絶望", "ぜつぼう"},
+            {"敗北", "はいぼく"},
+            {"鬼", "おに"},
+
+            {"落ち着き", "おちつき"},
+            {"悲しい", "かなしい"},
+            {"楽しい", "たのしい"},
+            {"怖がり", "こわがり"},
+            {"驚き", "おどろき"},
+            {"普通", "ふつう"},
+            {"涙目", "なみだめ"},
+    };
+
+    /** 探すときに比べる形にそろえた、1つの声の名前と話し方。 */
+    private static final class Key {
+        final String name;
+        final String reading;
+        final String style;
+        final String styleReading;
+
+        Key(VoiceCatalog.Entry e) {
+            name = normalize(e.character);
+            String r = readingOf(e.character);
+            reading = r == null ? name : normalize(r);
+            style = normalize(e.styleName);
+            styleReading = styleReading(style);
+        }
+
+        boolean nameHas(String q) {
+            return name.contains(q) || reading.contains(q);
+        }
+
+        boolean styleHas(String q) {
+            return style.contains(q) || styleReading.contains(styleReading(q));
+        }
+
+        /** 「ずんだもんささやき」「セクシーのずんだもん」のように続けた形か。 */
+        boolean joined(String q) {
+            for (int i = 2; i <= q.length() - 2; i++) {
+                String a = q.substring(0, i);
+                String b = q.substring(i);
+                if (pair(a, b)) return true;
+                if (b.length() > 2 && b.charAt(0) == 'の' && pair(a, b.substring(1))) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private boolean pair(String a, String b) {
+            return nameHas(a) && styleHas(b) || styleHas(a) && nameHas(b);
+        }
+    }
+
+    /** 文字を打つたびに比べるので、そろえた形は最初に1度だけ作る。 */
+    private static final Map<VoiceCatalog.Entry, Key> KEYS = new IdentityHashMap<>();
+    static {
+        for (VoiceCatalog.Entry e : VoiceCatalog.ENTRIES) KEYS.put(e, new Key(e));
+    }
+
     static String readingOf(String character) {
         for (String[] r : READINGS) if (r[0].equals(character)) return r[1];
         return null;
@@ -102,6 +193,37 @@ final class VoiceSearch {
         if (normalize(character).contains(q)) return true;
         String reading = readingOf(character);
         return reading != null && normalize(reading).contains(q);
+    }
+
+    /**
+     * 話し方で探す。キャラの名前だけで合うときは matches が先に見つけるので、
+     * ここでは話し方か、名前と話し方の組（「ずんだもん ささやき」。順番と空白の
+     * 有無は問わない）に合う声を返す。無ければ空。
+     */
+    static List<VoiceCatalog.Entry> byStyle(List<VoiceCatalog.Entry> entries,
+            String query) {
+        List<VoiceCatalog.Entry> out = new ArrayList<>();
+        String q = normalize(query);
+        if (q.isEmpty()) return out;
+        List<String> words = new ArrayList<>();
+        for (String w : query.split("[\\s\u3000]+")) {
+            String n = normalize(w);
+            if (!n.isEmpty()) words.add(n);
+        }
+        for (VoiceCatalog.Entry e : entries) {
+            Key k = KEYS.get(e);
+            boolean each = true;
+            for (String w : words) each &= k.nameHas(w) || k.styleHas(w);
+            if (each || k.styleHas(q) || k.joined(q)) out.add(e);
+        }
+        return out;
+    }
+
+    /** そろえた文字の中の漢字の言葉を、読みに置きかえる。 */
+    static String styleReading(String normalized) {
+        String s = normalized;
+        for (String[] w : STYLE_WORDS) s = s.replace(w[0], w[1]);
+        return s;
     }
 
     /**

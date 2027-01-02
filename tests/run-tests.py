@@ -15,8 +15,8 @@ Androidが音を受け取って鳴らす動きの代わりを置いて実コー�
 読み上げまでを、合成の代用品とつないで調べる。
 LINEの顔文字と絵文字（tests/line/）は、外すものと、外してはいけない
 普通のかっこや式を調べる。
-画面（tests/ui/）は、状態の言葉とキャラ検索のほか、画面の登録漏れと
-版の番号の食い違いを調べる。
+画面（tests/ui/）は、状態の言葉と声の検索のほか、画面の登録漏れと
+版の番号の食い違い、顔の絵と出典の食い違いを調べる。
 使い方: python3 tests/run-tests.py
 """
 import re, subprocess, sys, tempfile, os, shutil, glob
@@ -751,6 +751,47 @@ assert f"### {version[1]} (versionCode {version[0]})" in read("README.md"), \
     f"README has no entry for {version}"
 print("PASS screens registered, version", version)
 
+# ---- 顔の絵: 使うキャラ・入っている絵・出典の記載がそろっていること ----
+faces = dict(re.findall(r'case "([^"]+)": return R\.drawable\.(face_\w+);',
+                        read(JAVA_DIR + "/FaceIcon.java")))
+files = {os.path.basename(p): os.path.getsize(p) for p in
+         glob.glob(os.path.join(ROOT, "app/src/main/res/drawable*/face_*"))}
+assert faces and {f + ".webp" for f in faces.values()} == set(files), \
+    f"face files differ: {sorted(faces.values())} / {sorted(files)}"
+names = set(re.findall(r'L, "([^"]+)",', read(JAVA_DIR + "/VoiceCatalog.java")))
+notice = [l.split() for l in read("app/src/main/assets/faces/NOTICE.txt").split("\n")]
+for character, face in faces.items():
+    assert character in names, f"face of unknown character: {character}"
+    assert any(l[:2] == [character, face + ".webp"] for l in notice), \
+        f"face without source in NOTICE: {character} {face}"
+assert sum(files.values()) < 150_000, f"faces too large: {sum(files.values())}"
+def light(c):
+    v = [int(c[i:i + 2], 16) / 255 for i in (1, 3, 5)]
+    v = [x / 12.92 if x <= 0.04045 else ((x + 0.055) / 1.055) ** 2.4 for x in v]
+    return 0.2126 * v[0] + 0.7152 * v[1] + 0.0722 * v[2] + 0.05
+initial = read(JAVA_DIR + "/FaceInitial.java")
+tones = re.search(r"enum Tone \{(.*?)\}", initial, re.S).group(1).replace(",", " ").split()
+colors = re.search(r'name="face_colors">(.*?)</array>',
+                   read("app/src/main/res/values/colors.xml"), re.S).group(1)
+colors = re.findall(r"<item>(#[0-9A-F]{6})</item> <!-- (\w+) ", colors)
+assert [tone for _, tone in colors] == tones, f"face colors differ from tones: {colors} / {tones}"
+night = re.search(r'name="card">(#\w+)', read("app/src/main/res/values-night/colors.xml")).group(1)
+letter = "#" + re.search(r"DARK_LETTER = 0xFF(\w{6})", read(JAVA_DIR + "/FaceIcon.java")).group(1)
+for c, tone in colors:
+    assert max(1.05 / light(c), light(c) / light(letter)) >= 4.5 \
+        and light(c) / light(night) >= 3, f"face color hard to see: {tone} {c}"
+toned = re.findall(r'case "([^"]+)":', initial)
+assert sorted(toned) == sorted(names - set(faces)), \
+    f"initials without color, or color without use: {set(toned) ^ (names - set(faces))}"
+pages = read(JAVA_DIR + "/OfficialPage.java")
+page_of, note_of = pages.split("static String noteOf(")
+paged = re.findall(r'case "([^"]+)":', page_of)
+assert sorted(paged) == sorted(names), f"official page missing or unused: {set(paged) ^ names}"
+noted = re.findall(r'case "([^"]+)":', note_of)
+assert sorted(noted) == sorted(names - set(faces)), \
+    f"reason for no picture missing or unused: {set(noted) ^ (names - set(faces))}"
+print("PASS face icons:", len(faces), "images with source,", len(names) - len(faces), "initials")
+
 # ---- 読みの表: 書き間違い・重なり・カタカナ以外の混入 ----
 def table(name, most):
     seen = {}
@@ -875,7 +916,8 @@ with tempfile.TemporaryDirectory() as d:
     # ---- 画面の言葉とキャラ検索 ----
     ud = os.path.join(d, "ui")
     shutil.copytree(os.path.join(ROOT, "tests", "ui"), ud)
-    for name in ["HomeState.java", "VoiceSearch.java", "VoiceCatalog.java"]:
+    for name in ["HomeState.java", "VoiceSearch.java", "FaceInitial.java", "OfficialPage.java",
+                 "VoiceCatalog.java"]:
         shutil.copy(os.path.join(ROOT, JAVA_DIR, name),
                     os.path.join(ud, "jp/boibokun/tts", name))
     sources = [os.path.relpath(p, ud) for p in
