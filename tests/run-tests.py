@@ -48,7 +48,8 @@ methods = [extract(n) for n in
             "splitForQueue", "compareOrder", "shouldRequeueFocus",
             "focusRetryDelayMs", "lineSeenKey", "isLineRepeatOccurrence",
             "isLineShortHold", "isLineShortJudgeRead", "museConfirmLength",
-            "museIdleLength", "museShortReady", "isMuseLatinEnd",
+            "museIdleLength", "museShortReady",
+            "museHeadingReady", "isMuseButtonLabel", "isMuseLatinEnd",
             "isMuseLineBreak",
             "commonPrefixLen", "fuzzyPrefixLen", "lineUiReason",
             "quoteStripCandidate"]]
@@ -200,6 +201,13 @@ public class T {
         for (String r : shortUi) {
             check(!museShortReady(r, 5000, true, true),
                   "short ui/status not read: " + r);
+        }
+        // v0.6.20: 返事の枠の中の見出しは読み、経過表示・ボタン名は読まない
+        for (String r : new String[]{"注文", "配送", "セキュリティ通知", "対応中", "Orders"}) {
+            check(museHeadingReady(r), "heading ready: " + r);
+        }
+        for (String r : shortUi) {
+            check(!museHeadingReady(r), "ui/status not heading: " + r);
         }
         // 英文の文末「英字＋. ＋空白」。「...」は文末にしない
         String en = "This is the first sentence. And this continues";

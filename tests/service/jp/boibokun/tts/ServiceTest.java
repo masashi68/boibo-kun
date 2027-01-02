@@ -1634,6 +1634,103 @@ public class ServiceTest {
                 "skip reason logged without body: " + skip);
     }
 
+    /** 実機どおり、入力中は案内文が消え、送信で戻る画面。下端に合わせて並べる。 */
+    static void museLive(boolean typing, String... rows) {
+        int shown = Math.min(rows.length, 7);
+        museSent(!typing, false, Arrays.copyOfRange(rows, rows.length - shown, rows.length));
+    }
+
+    /** 画面だけ進める短い待ち（再生の往復は待たない）。 */
+    static void quick(long ms) throws Exception {
+        Handler.advance(ms);
+        Thread.sleep(3);
+    }
+
+    // v0.6.20: 新しく送った発言への返事なら、前に読んだ文と同じ文でも読む
+    static void museSameReplyAgain() throws Exception {
+        String a = "これは長めの返事のテストなのだ。最後まで読めたら成功なのだ。";
+        String b = "もう一度、長めの文章を送るのだ。これで最後の文なのだ。";
+        String[][] turns = {{"長い文", a}, {"長い文", b}, {"短い文", "はい"},
+                {"長い文", a}, {"短い文", "はい"}, {"長い文", b}, {"長い文", b},
+                {"次の文を返して。" + a, a}, {"短い文", "はい"}, {"短い文", "はい"}};
+        for (boolean gradual : new boolean[]{false, true}) {
+            freshService();
+            List<String> rows = new ArrayList<>();
+            rows.add("a過去の返信なのだ。これは既読登録だけされるはずなのだ。");
+            museLive(false, rows.toArray(new String[0]));
+            settle(2000);
+            for (int n = 0; n < turns.length; n++) {
+                museLive(true, rows.toArray(new String[0]));
+                quick(1000);
+                rows.add("o" + turns[n][0]);
+                museLive(false, rows.toArray(new String[0]));
+                quick(1000);
+                String full = turns[n][1];
+                for (int len = gradual ? 3 : full.length(); ; len += 3) {
+                    int end = Math.min(full.length(), len);
+                    rows.add("a" + full.substring(0, end));
+                    museLive(false, rows.toArray(new String[0]));
+                    quick(100);
+                    if (end == full.length()) break;
+                    rows.remove(rows.size() - 1);
+                }
+                settle(4000);
+                check(String.join("", spoken()).equals(full),
+                        "same reply again " + gradual + "/" + n + ": " + spoken());
+                AudioTrack.SPOKEN.clear();
+            }
+            // さかのぼって戻っても、同じ文を読み直さない
+            String[] all = rows.toArray(new String[0]);
+            for (int end = all.length - 1; end > 7; end -= 2) {
+                museScroll(end);
+                museLive(false, Arrays.copyOf(all, end));
+                quick(400);
+            }
+            for (int end = 8; end <= all.length; end++) {
+                museScroll(end);
+                museLive(false, Arrays.copyOf(all, end));
+                quick(400);
+            }
+            settle(4000);
+            check(spoken().isEmpty(), "scroll back no reread " + gradual + ": " + spoken());
+        }
+    }
+
+    // v0.6.20: 返事の枠の中の見出しや短い箇条書きも、上から順に読む
+    static void museHeadingsInReply() throws Exception {
+        String[] parts = {"おはようなのだ。過去24時間のGmailサマリーなのだ。", "配送",
+                "ヨドバシから2件出荷、どちらもゆうパックなのだ。", "注文",
+                "お店からお詫びメールが2通、届いているのだ。", "レシートが1件",
+                "セキュリティ通知", "該当なしなのだ。"};
+        for (boolean frame : new boolean[]{true, false}) {
+            for (int shown = 1; shown <= parts.length; shown += parts.length - 1) {
+                freshService();
+                AccessibilityNodeInfo empty = node(MUSE, "", 0, 0, 1080, 2400);
+                AccessibilityService.root = empty;
+                event(MUSE);
+                settle(2000);
+                for (int count = shown; count <= parts.length; count++) {
+                    AccessibilityNodeInfo root = node(MUSE, "", 0, 0, 1080, 2400);
+                    AccessibilityNodeInfo box = frame
+                            ? node(MUSE, "", 43, 450, 961, 2100) : root;
+                    for (int i = 0; i < count; i++) {
+                        box.children.add(node(MUSE, parts[i], i % 2 == 1 ? 88 : 128,
+                                480 + i * 180, 900, 600 + i * 180));
+                    }
+                    if (frame) root.children.add(box);
+                    root.children.add(node(MUSE, "メッセージ", 185, 2250, 420, 2310));
+                    AccessibilityService.root = root;
+                    event(MUSE);
+                    quick(300);
+                }
+                for (int i = 0; i < 4; i++) settle(2000);
+                check(String.join("", spoken()).equals(String.join("", parts)),
+                        "headings in order " + frame + "/" + shown + ": " + spoken());
+                AudioTrack.SPOKEN.clear();
+            }
+        }
+    }
+
     public static void main(String[] args) throws Exception {
         callTest(15000);
         callTest(40000);
@@ -1687,6 +1784,8 @@ public class ServiceTest {
         museEnglishLongReply();
         museShortConversation();
         museReplyRightAfterSend();
+        museSameReplyAgain();
+        museHeadingsInReply();
         System.out.println("ALL PASS (service)");
     }
 }

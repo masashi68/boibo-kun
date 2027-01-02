@@ -14,6 +14,8 @@ public class AccessibilityNodeInfo {
     public boolean isVisibleToUser(){return visible;}
     public boolean isEditable(){return editable;}
     public boolean isPassword(){return password;}
+    public boolean showingHint=false;
+    public boolean isShowingHintText(){return showingHint;}
     public void getBoundsInScreen(Rect r){ r.left=bounds.left;r.top=bounds.top;r.right=bounds.right;r.bottom=bounds.bottom; }
     public int getChildCount(){return children.size();}
     public AccessibilityNodeInfo getChild(int i){return children.get(i);}
