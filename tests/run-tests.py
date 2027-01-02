@@ -73,6 +73,8 @@ public class T {
         // 項目2: github.com を含む普通の文が途中で切られない
         String ex = "原因が分かったのだ。github.comの設定が古かったので、"
                 + "トークンを作り直す必要があるのだ。手順は三つあるのだ。";
+        check(cleanForReading("詳しくは https://example.com/a?b=1を見てほしいのだ。").contains("を見てほしいのだ。"), "url keeps following text");
+        check(!cleanForReading("詳しくは https://example.com/a?b=1を見てほしいのだ。").contains("example"), "url itself removed");
         check(cleanForReading(ex).contains("手順は三つあるのだ"), "item2 clean keeps tail");
         check(cardUiReason(ex) == null, "item2 cardUiReason null");
         check(cardUiReason("github.comの設定を見てほしいのだ") == null,

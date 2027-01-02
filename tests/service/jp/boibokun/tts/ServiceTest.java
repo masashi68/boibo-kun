@@ -1699,8 +1699,8 @@ public class ServiceTest {
     // v0.6.20: 返事の枠の中の見出しや短い箇条書きも、上から順に読む
     static void museHeadingsInReply() throws Exception {
         String[] parts = {"おはようなのだ。過去24時間のGmailサマリーなのだ。", "配送",
-                "ヨドバシから2件出荷、どちらもゆうパックなのだ。", "注文",
-                "お店からお詫びメールが2通、届いているのだ。", "レシートが1件",
+                "文具店から2件出荷、どちらも宅配便なのだ。", "注文",
+                "お店から説明のメールが2通、届いているのだ。", "レシートが1件",
                 "セキュリティ通知", "該当なしなのだ。"};
         for (boolean frame : new boolean[]{true, false}) {
             for (int shown = 1; shown <= parts.length; shown += parts.length - 1) {
@@ -1726,6 +1726,114 @@ public class ServiceTest {
                 for (int i = 0; i < 4; i++) settle(2000);
                 check(String.join("", spoken()).equals(String.join("", parts)),
                         "headings in order " + frame + "/" + shown + ": " + spoken());
+                AudioTrack.SPOKEN.clear();
+            }
+        }
+    }
+
+    static final int VIEW_TOP = 150;
+    static int viewY; // 今のスクロール位置
+
+    /**
+     * 画面より長い会話の一部を表示する。rows は「o発言」か「a段落|段落」。
+     * hidden なら、見えている枠の中の画面外の段落もノードとして残す
+     * （位置は表示範囲で切り取られ、上下が逆転する）。
+     */
+    static int museView(boolean hidden, boolean typing, int y, String... rows) {
+        int end = typing ? 1350 : 2200;
+        AccessibilityNodeInfo root = node(MUSE, "", 0, 0, 1080, 2400);
+        root.children.add(node(MUSE, "ずん", 500, 90, 580, 140));
+        int at = 0;
+        for (String row : rows) {
+            boolean own = row.charAt(0) == 'o';
+            String[] parts = row.substring(1).split("\\|");
+            int height = 15;
+            for (String part : parts) height += 60 * ((part.length() - 1) / 20 + 1) + 45;
+            int a = at - y + VIEW_TOP, b = a + height;
+            if (b > VIEW_TOP && a < end) {
+                AccessibilityNodeInfo box = node(MUSE, "", own ? 400 : 43,
+                        Math.max(a, VIEW_TOP), own ? 1036 : 961, Math.min(b, end));
+                int top = a + 30;
+                for (String part : parts) {
+                    int bottom = top + 60 * ((part.length() - 1) / 20 + 1);
+                    AccessibilityNodeInfo n = node(MUSE, part, own ? 440 : 88,
+                            Math.max(top, VIEW_TOP), own ? 1000 : 940, Math.min(bottom, end));
+                    n.visible = bottom > VIEW_TOP && top < end;
+                    if (n.visible || hidden) box.children.add(n);
+                    top = bottom + 45;
+                }
+                root.children.add(box);
+            }
+            at += height + 40;
+        }
+        if (!typing) root.children.add(node(MUSE, "メッセージ", 185, 2260, 420, 2320));
+        if (y != viewY) {
+            AccessibilityEvent e = new AccessibilityEvent();
+            e.type = AccessibilityEvent.TYPE_VIEW_SCROLLED;
+            e.pkg = MUSE;
+            e.scrollY = y;
+            e.maxScrollY = Math.max(1, at);
+            service.onAccessibilityEvent(e);
+            viewY = y;
+        }
+        AccessibilityService.root = root;
+        event(MUSE);
+        return Math.max(0, at - (end - VIEW_TOP));
+    }
+
+    /** to までスクロールする。 */
+    static void museSlide(boolean hidden, int to, int step, String... rows) throws Exception {
+        while (viewY != to) {
+            int next = viewY < to ? Math.min(to, viewY + step) : Math.max(to, viewY - step);
+            museView(hidden, false, next, rows);
+            quick(200);
+        }
+    }
+
+    // v0.6.21: 画面に入りきらない長い返事を最後まで、順番どおりに読む
+    static void museLongReply() throws Exception {
+        String mail = "おはようなのだ。過去24時間のサマリーなのだ。|配送|文具店から2件出荷、どちらも宅配便なのだ。"
+                + "|「見本A 限定ノートとペンのセット」伝票番号 0001：https://example.com/a?b=1&c=ja"
+                + "|「見本B 十二色の色えんぴつ」伝票番号 0002：https://example.com/a?b=2&c=ja|注文"
+                + "|本屋の注文が一部変更になったのだ。在庫の数え間違いで、二冊のうち一冊は来週の発送になるとのこと。"
+                + "店から説明のメールが2通、別に発送予定のお知らせも届いているのだ。届け先と支払いの変更は店の側で"
+                + "手続きされ、キミの手続きは不要とのことなのだ。詳しくはメールの本文を見てほしいのだ。急ぎの用件は無いのだ。"
+                + "|見本の領収書が1件届いているのだ。きのうの分なのだ。|セキュリティ通知|該当なしなのだ。"
+                + "|結果メールは、どちらもまだ届いていないのだ。届いたらすぐに知らせるのだ。";
+        String want = mail.replaceAll("https?://[!-~]+", "").replace("|", "").replace(" ", "");
+        String old = "aさらに前の長い返事なのだ。この文は一度も画面に出していないのだ。|二つ目の段落も、同じように昔の文なのだ。"
+                + "|三つ目の段落なのだ。これも読まれてはいけない、昔の文なのだ。|四つ目の段落なのだ。ここまでが昔の返事なのだ。";
+        for (boolean hidden : new boolean[]{true, false}) {
+            freshService();
+            viewY = -1;
+            String[] rows = {old, "o前の発言なのだ", old.replace("さらに", "もっと"), "o最初の発言", "a" + mail};
+            int end = museView(hidden, false, 0, rows);
+            museView(hidden, false, end, rows);
+            settle(3000);
+            AudioTrack.SPOKEN.clear();
+            for (int turn = 0; turn < 2; turn++) {
+                String name = (hidden ? "画面外あり" : "画面外なし") + "/" + turn;
+                museView(hidden, true, viewY, rows);
+                quick(1000);
+                rows = Arrays.copyOf(rows, rows.length + 1);
+                rows[rows.length - 1] = "oサマリーをもう一回";
+                end = museView(hidden, false, viewY, rows);
+                museView(hidden, false, end, rows);
+                quick(1000);
+                int own = end + 2000; // 送った発言が画面の上の方に来る位置
+                rows = Arrays.copyOf(rows, rows.length + 1);
+                rows[rows.length - 1] = "a" + mail;
+                end = museView(hidden, false, Math.min(own, end + 1800), rows);
+                quick(1500);
+                museSlide(hidden, end, 400, rows);
+                for (int i = 0; i < 8; i++) settle(2000);
+                check(String.join("", spoken()).replace(" ", "").equals(want),
+                        "long reply read to the end " + name + ": " + spoken());
+                AudioTrack.SPOKEN.clear();
+                museSlide(hidden, 0, 700, rows);
+                museSlide(hidden, end, 900, rows);
+                settle(3000);
+                check(spoken().isEmpty(), "scroll back reads nothing " + name + ": " + spoken());
                 AudioTrack.SPOKEN.clear();
             }
         }
@@ -1786,6 +1894,7 @@ public class ServiceTest {
         museReplyRightAfterSend();
         museSameReplyAgain();
         museHeadingsInReply();
+        museLongReply();
         System.out.println("ALL PASS (service)");
     }
 }

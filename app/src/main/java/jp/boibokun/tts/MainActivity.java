@@ -457,7 +457,7 @@ public class MainActivity extends Activity {
                 : log);
         text.append("\n\nトーク名判定（直近5行）\n")
                 .append(talkLog.isEmpty() ? "まだ記録がありません" : talkLog);
-        text.append("\n\nMuse再生開始（直近5行）\n")
+        text.append("\n\nMuse再生開始（直近10行）\n")
                 .append(playLog.isEmpty() ? "まだ記録がありません" : playLog);
         String skipLog = prefs.getString(
                 SelectionReadService.DIAG_SKIP_LOG_KEY, "");
