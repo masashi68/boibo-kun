@@ -75,15 +75,70 @@ fetch "https://github.com/VOICEVOX/voicevox_vvm/releases/download/0.18.0/0.vvm" 
   app/src/main/assets/model/0.vvm \
   ecd35374d4182cd883cba5040376f7f888cc6ba248b1c2f4cea07cdb34bb1318
 
-# OpenJTalk 辞書 1.11
-# SHA256は手元で動作確認済みの downloads/dict.tar.gz から記録したもの。
-# tar.gz自体は常に照合し、展開先が無ければ展開する
-fetch "https://sourceforge.net/projects/open-jtalk/files/Dictionary/open_jtalk_dic-1.11/open_jtalk_dic_utf_8-1.11.tar.gz/download" \
-  downloads/dict.tar.gz \
-  33e9cd251bc41aa2bd7ca36f57abbf61eae3543ca25ca892ae345e394cb10549
-if [ ! -d app/src/main/assets/dict/open_jtalk_dic_utf_8-1.11 ]; then
-  mkdir -p app/src/main/assets/dict
-  tar -xzf downloads/dict.tar.gz -C app/src/main/assets/dict
+# 日本語の辞書: PyPI の pyopenjtalk-plus 0.4.1.post11 に入っているもの
+# （Open JTalk 1.11 の辞書の読みとアクセントを改良したもの。形式と容量は同じ）
+fetch "https://files.pythonhosted.org/packages/70/78/17557c47e57cb28d923326f6b7437316a634cdff269106b20fab44105731/pyopenjtalk_plus-0.4.1.post11.tar.gz" \
+  downloads/pyopenjtalk_plus-0.4.1.post11.tar.gz \
+  030f774945f967ce8e15a7c014ecfb0d2ed0ed01c74777ae21721a03590dfbf1
+DICT_SHA=672fb2ebf08f11aaa0644c792303260ccc29ca0acdea708c3f2fdb1580c8207d
+if ! echo "$DICT_SHA  app/src/main/assets/dict/pyopenjtalk-plus-0.4.1.post11/sys.dic" \
+    | sha256sum -c - >/dev/null 2>&1; then
+  mkdir -p app/src/main/assets/dict/pyopenjtalk-plus-0.4.1.post11
+  tar -xzf downloads/pyopenjtalk_plus-0.4.1.post11.tar.gz \
+    -C app/src/main/assets/dict/pyopenjtalk-plus-0.4.1.post11 --strip-components=3 \
+    pyopenjtalk_plus-0.4.1.post11/pyopenjtalk/dictionary
+  echo "$DICT_SHA  app/src/main/assets/dict/pyopenjtalk-plus-0.4.1.post11/sys.dic" \
+    | sha256sum -c -
+fi
+# 0.6.26 までの辞書が残っていると、APKに両方入ってしまう
+rm -rf app/src/main/assets/dict/open_jtalk_dic_utf_8-1.11
+
+# 英単語の読みを推測するモデル: VOICEVOX公式の kanalizer（MIT、v5）
+# Hugging Face から取れないときは、同じモデルが入っている公式の
+# PyPI パッケージから取り出す
+KANA=app/src/main/assets/yomi/c2k.safetensors
+KANA_SHA=b0a86e9c0b0df54c33d8ed7e78540df1f874f5eabaedc168b53b4b1ec5890513
+kana_ok() { echo "$KANA_SHA  $1" | sha256sum -c - >/dev/null 2>&1; }
+if kana_ok "$KANA"; then
+  echo "skip (hash ok): $KANA"
+else
+  echo "fetch: kanalizer c2k.safetensors"
+  curl -fL --retry 3 -o downloads/c2k.safetensors \
+    "https://huggingface.co/VOICEVOX/kanalizer-model/resolve/v5/model/c2k.safetensors" || true
+  if ! kana_ok downloads/c2k.safetensors; then
+    echo "Hugging Face から取れないため、PyPI の kanalizer 0.1.1 から取り出します"
+    fetch "https://files.pythonhosted.org/packages/a9/82/5c93ae789fa44f3615ee465e36ce39ea4c3973d597a93dfa4c8ba4ff6edf/kanalizer-0.1.1-cp39-abi3-manylinux_2_28_x86_64.whl" \
+      downloads/kanalizer-0.1.1.whl \
+      bb86f3fa2cfe4034fa68f3035e3235bb6ee314e1957aac9c0426d651e473709a
+    unzip -oq downloads/kanalizer-0.1.1.whl kanalizer/_rust.abi3.so -d downloads/kanalizer
+    # ライブラリの中に brotli で圧縮されて入っている（806634バイト目から）
+    if command -v node >/dev/null; then
+      node -e '
+        const fs = require("fs"), zlib = require("zlib");
+        const so = fs.readFileSync("downloads/kanalizer/kanalizer/_rust.abi3.so");
+        const d = zlib.createBrotliDecompress(), out = [];
+        d.on("data", c => out.push(c));
+        // 後ろに続くライブラリの中身は、モデルの終わりで無視される
+        const save = () => fs.writeFileSync("downloads/c2k.safetensors", Buffer.concat(out));
+        d.on("end", save); d.on("error", save);
+        d.end(so.subarray(806634));'
+    else
+      python3 -c '
+import brotli
+so = open("downloads/kanalizer/kanalizer/_rust.abi3.so", "rb").read()[806634:]
+d, out = brotli.Decompressor(), []
+# 後ろに続くライブラリの中身まで渡すと失敗するので、1バイトずつ進める
+for i in range(len(so)):
+    if d.is_finished(): break
+    out.append(d.process(so[i:i + 1]))
+open("downloads/c2k.safetensors", "wb").write(b"".join(out))' || true
+    fi
+    if ! kana_ok downloads/c2k.safetensors; then
+      echo "kanalizer のモデルを取れませんでした: $KANA" >&2
+      exit 1
+    fi
+  fi
+  cp downloads/c2k.safetensors "$KANA"
 fi
 
 echo "done. 次は ./build-manual.sh"

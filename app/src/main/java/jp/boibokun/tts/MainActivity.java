@@ -180,6 +180,10 @@ public class MainActivity extends BaseActivity {
         Ui.note(card, "読書アプリの速さは、そのアプリで決めます。");
         Ui.divider(card);
         tuneRow = Ui.link(card, "", () -> openPage(VoiceTuneActivity.class));
+        Ui.divider(card);
+        Ui.link(card, Ui.twoLines(this, "読み間違いを直す",
+                        "ユーザー辞書に読みを登録します"),
+                () -> openPage(YomiActivity.class));
     }
 
     /** 選択中の声を表示する（声の選択画面から戻ったとき onResume で更新）。 */

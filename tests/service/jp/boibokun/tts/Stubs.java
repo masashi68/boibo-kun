@@ -2,6 +2,7 @@ package jp.boibokun.tts;
 import android.content.Context;
 import java.util.*;
 class MainActivity {}
+class YomiDict { static int revision() { return 0; } }
 class StatusWidgetProvider { static void refresh(Context c) {} }
 class VoiceCatalog { static class Entry { int styleId = 3; } }
 class VoicePrefs {

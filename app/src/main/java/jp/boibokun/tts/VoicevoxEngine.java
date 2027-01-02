@@ -117,7 +117,7 @@ final class VoicevoxEngine {
     private static VoicevoxEngine create(Context context,
                                          boolean forceExtract) throws Exception {
         File base = new File(context.getFilesDir(), "voicevox");
-        File dictDir = new File(base, "dict/open_jtalk_dic_utf_8-1.11");
+        File dictDir = new File(base, "dict/" + DICT_NAME);
         File modelFile = new File(base, "model/0.vvm");
         lastReextracted = false;
         // 展開状態を検証する。辞書assetは圧縮されているため openFd では
@@ -129,6 +129,7 @@ final class VoicevoxEngine {
         if (forceExtract || !dictIntact(context, dictRoot)) {
             Log.i(TAG, "extracting dictionary... force=" + forceExtract);
             new File(dictRoot, DICT_MARKER).delete();
+            deleteOtherDicts(dictRoot);
             copyAssetTree(context, "dict", dictRoot);
             writeDictMarker(context, dictRoot);
             lastReextracted = true;
@@ -145,6 +146,7 @@ final class VoicevoxEngine {
         Log.i(TAG, "onnxruntime: " + ortPath + " exists=" + new File(ortPath).exists());
         Onnxruntime ort = Onnxruntime.loadOnce().filename(ortPath).perform();
         OpenJtalk openJtalk = new OpenJtalk(dictDir.getAbsolutePath());
+        YomiDict.get(context).attach(openJtalk);
         // 全コア（0指定）はbig.LITTLEで遅いコアに引きずられ競合しやすいため4に制限。
         // GPUはAndroid向けビルドで使えないのでCPUを明示し、AUTOの判定を省く。
         cpuThreads = Math.min(4, Runtime.getRuntime().availableProcessors());
@@ -313,7 +315,8 @@ final class VoicevoxEngine {
     private AudioQuery createQuery(String text, int speechRate, int pitch,
                                    VoiceTuning tuning,
                                    VoiceCatalog.Entry entry) throws Exception {
-        AudioQuery query = synthesizer.createAudioQuery(text, entry.styleId);
+        // 登録した言葉と英単語の読みは、ここでまとめて効かせる
+        AudioQuery query = YomiDict.get(appContext).query(synthesizer, text, entry.styleId);
         AudioQueryTuner.apply(query, speechRate, pitch, tuning);
         query.outputSamplingRate = SAMPLE_RATE;
         query.outputStereo = false;
@@ -378,6 +381,23 @@ final class VoicevoxEngine {
         if (!dest.exists() || dest.length() == 0) return false;
         long expected = assetLength(context, assetPath);
         return expected < 0 || dest.length() == expected;
+    }
+
+    /** 使う辞書の名前（assets/dict の下）。中身を替えたら名前も変える。 */
+    private static final String DICT_NAME = "pyopenjtalk-plus-0.4.1.post11";
+
+    /** 前の版が展開した辞書を消し、新しい辞書の分の空きを作る。 */
+    private static void deleteOtherDicts(File dictRoot) {
+        File[] dirs = dictRoot.listFiles();
+        if (dirs == null) return;
+        for (File dir : dirs) {
+            if (!dir.isDirectory() || dir.getName().equals(DICT_NAME)) continue;
+            File[] files = dir.listFiles();
+            if (files != null) {
+                for (File f : files) f.delete();
+            }
+            if (!dir.delete()) Log.w(TAG, "old dictionary not deleted: " + dir);
+        }
     }
 
     /** 辞書展開の完了マーカー（dict直下。OpenJtalkの辞書dirの外に置く）。 */

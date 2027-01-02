@@ -9,6 +9,8 @@ SelectionReadService 本体を Android スタブ＋仮想時計
 実経路を通すシナリオテストを実行する。TTSエンジン（tests/tts/）は、
 Androidが音を受け取って鳴らす動きの代わりを置いて実コードを動かす。
 声の調整（tests/tuning/）は、合成へ渡す値・間・保存を調べる。
+読み方の辞書（tests/yomi/）は、本物の表で文の直し方を、COREの代わりを
+置いて登録した言葉の効き方を調べる。
 画面（tests/ui/）は、状態の言葉とキャラ検索のほか、画面の登録漏れと
 版の番号の食い違いを調べる。
 使い方: python3 tests/run-tests.py
@@ -408,6 +410,10 @@ class VoicePrefs {
         return new VoiceCatalog.Entry();
     }
 }
+class YomiDict {
+    static volatile int revision = 0;
+    static int revision() { return revision; }
+}
 class BoiboTtsService {
     static List<String> splitSentences(String text) {
         List<String> out = new ArrayList<>();
@@ -637,6 +643,16 @@ public class PlayerTest {
         check(latch12.await(15, TimeUnit.SECONDS)
                         && VoicevoxEngine.SYNTH_ORDER.size() == 1,
                 "tuning-same reuses prefetch: " + VoicevoxEngine.SYNTH_ORDER);
+        // 先読みした後で読みを登録したら、古い読みの音を使わず作り直す
+        VoicevoxEngine.SYNTH_ORDER.clear();
+        p7.prefetch("登録の前に先読みした文なのだ。");
+        Thread.sleep(250);
+        YomiDict.revision++;
+        CountDownLatch latchY = new CountDownLatch(1);
+        p7.start("登録の前に先読みした文なのだ。", null, e -> latchY.countDown());
+        check(latchY.await(15, TimeUnit.SECONDS)
+                        && VoicevoxEngine.SYNTH_ORDER.size() == 2,
+                "dictionary change drops prefetch: " + VoicevoxEngine.SYNTH_ORDER);
         // 読んでいる途中で変えても、その読み上げの中では声を変えない
         VoicePrefs.tuning = VoiceTuning.STANDARD;
         android.media.AudioTrack.SPOKEN.clear();
@@ -731,6 +747,27 @@ assert f"### {version[1]} (versionCode {version[0]})" in read("README.md"), \
     f"README has no entry for {version}"
 print("PASS screens registered, version", version)
 
+# ---- 読みの表: 書き間違い・重なり・カタカナ以外の混入 ----
+def table(name, most):
+    seen = {}
+    for n, line in enumerate(read("app/src/main/assets/yomi/" + name).split("\n"), 1):
+        if not line or line.startswith("#"):
+            continue
+        row = line.split("\t")
+        assert 2 <= len(row) <= most and row[-1], f"{name}:{n} 列の数: {line}"
+        assert row[0] not in seen, f"{name}:{n} 重なり: {row[0]}"
+        seen[row[0]] = row[1:]
+    return seen
+
+words = table("english.tsv", 2)
+for word, (kana,) in words.items():
+    assert re.fullmatch(r"[a-z][a-z' -]*|[A-Z]{2,3}", word), f"英単語の書き方: {word}"
+    assert kana == "-" or re.fullmatch(r"[ァ-ヴー]+", kana), f"読み: {word} {kana}"
+fixes = table("fixes.tsv", 4)
+for old, (new, *_) in fixes.items():
+    assert new and new != old, f"直していない: {old}"
+print("PASS reading tables:", len(words), "words,", len(fixes), "fixes")
+
 with tempfile.TemporaryDirectory() as d:
     open(os.path.join(d, "T.java"), "w").write(harness)
     subprocess.run([JAVAC, "-encoding", "UTF-8", "T.java"], cwd=d, check=True)
@@ -792,6 +829,19 @@ with tempfile.TemporaryDirectory() as d:
                glob.glob(os.path.join(vd, "**", "*.java"), recursive=True)]
     subprocess.run([JAVAC, "-encoding", "UTF-8"] + sources, cwd=vd, check=True)
     subprocess.run([JAVA, "jp.boibokun.tts.TuningTest"], cwd=vd, check=True)
+
+    # ---- 読み方の辞書（文の直し・登録した言葉・英単語の推測） ----
+    yd = os.path.join(d, "yomi")
+    shutil.copytree(os.path.join(ROOT, "tests", "yomi"), yd)
+    for name in ["Yomi.java", "WordFinder.java", "YomiKana.java", "UserWords.java",
+                 "YomiReading.java", "YomiDict.java", "Kanalizer.java"]:
+        shutil.copy(os.path.join(ROOT, JAVA_DIR, name),
+                    os.path.join(yd, "jp/boibokun/tts", name))
+    sources = [os.path.relpath(p, yd) for p in
+               glob.glob(os.path.join(yd, "**", "*.java"), recursive=True)]
+    subprocess.run([JAVAC, "-nowarn", "-encoding", "UTF-8"] + sources, cwd=yd, check=True)
+    subprocess.run([JAVA, "jp.boibokun.tts.YomiTest",
+                    os.path.join(ROOT, "app/src/main/assets")], cwd=yd, check=True)
 
     # ---- 画面の言葉とキャラ検索 ----
     ud = os.path.join(d, "ui")

@@ -55,7 +55,7 @@
   x86エミュレータ等では合成できない）
 - Muse自動読み上げの対象は Museアプリ
   （パッケージ名 `com.facebook.aura`。既定で対象になっている）
-- APKは約105MB。初回起動時に辞書（約103MB）とモデル（約57MB）を
+- APKは約110MB。初回起動時に辞書（約103MB）とモデル（約57MB）を
   内部ストレージへ展開するため、空き容量に余裕を見ること。
 
 ## 2. 入手
@@ -94,7 +94,8 @@ cd boibo-kun
 | VOICEVOX CORE（Android Java API AAR） | 0.17.3 | https://github.com/VOICEVOX/voicevox_core/releases/tag/0.17.3 |
 | VOICEVOX ONNX Runtime（Android arm64） | 1.23.2 | https://github.com/VOICEVOX/onnxruntime-builder/releases/tag/voicevox_onnxruntime-1.23.2 |
 | 音声モデル 0.vvm | voicevox_vvm 0.18.0 | https://github.com/VOICEVOX/voicevox_vvm/releases/tag/0.18.0 |
-| OpenJTalk 辞書 | 1.11 | https://sourceforge.net/projects/open-jtalk/files/Dictionary/open_jtalk_dic-1.11/ |
+| 日本語の辞書（pyopenjtalk-plus に入っているもの） | 0.4.1.post11 | https://pypi.org/project/pyopenjtalk-plus/ |
+| 英単語の読みのモデル（VOICEVOX kanalizer） | v5 | https://huggingface.co/VOICEVOX/kanalizer-model （取れないときは https://pypi.org/project/kanalizer/ ） |
 | Android SDK Platform / Build-Tools | 35 / 35.0.0 | dl.google.com |
 | JDK | Temurin 17 | Adoptium |
 
@@ -179,6 +180,24 @@ cd boibo-kun
 - 効き始め: Muse・LINE・選択・共有は次の読み上げから、読書アプリは次の文から。
 - 読み始めの音が欠ける（Bluetoothイヤホンなど）ときは「読み始めの間」を、
   文が詰まって聞こえるときは「文と文の間」を長くして試す。
+
+### 4.5 読み間違いを直す（ユーザー辞書）
+
+1. メイン画面の「声と速さ」の「読み間違いを直す」を押す。
+2. 「言葉を登録する」を押し、文章に出てくるとおりの言葉と、読み（ひらがなか
+   カタカナ）を入れる。言葉の下に、今の読みが出る。
+3. 「この読みで聞いてみる」で確かめ、「登録する」を押す。高さ（アクセント）は
+   そのままでよい。変えたいときは「ほかの高さも聞いて選ぶ」を押し、候補を
+   聞いて、よいものを最後に押す。
+4. 次に読む文から効く。直す・消すときは、一覧の言葉を押す。
+
+- 1文字だけの言葉（「東」など）は、ほかの言葉の中の同じ文字まで変わることが
+  ある。「東さん」のように前後も入れる。
+- 「C++」「U-NEXT」のような、記号や数字の入った言葉も登録できる。
+- 登録しても読みが変わらないときだけ、「この読みをもっと優先する」をオンにする。
+- 英単語は、登録しなくてもカタカナで読む（GitHub→ギットハブ）。辞書に無い単語は
+  推測なので、違っていたら登録する。「英単語をカタカナで読む」でオフにもできる。
+- 「文を読ませて確かめる」に文を入れると、読み方が文字で出て、声でも聞ける。
 
 ## 5. 常駐読み上げ（ユーザー補助）
 
@@ -447,7 +466,9 @@ LINE発言を再生した場合も、項目の種別で伏せる）。
 - 音声モデル（.vvm）は公式規約によりアプリへの組み込み・再配布が
   認められている。ただしモデルのリバースエンジニアリング禁止、
   公序良俗に反する利用禁止等の条件がある。詳細は上記規約を確認すること。
-- 同梱する ONNX Runtime、OpenJTalk 辞書にもそれぞれのライセンスがある。
+- 同梱する ONNX Runtime、日本語の辞書、英単語の読みのモデルにもそれぞれの
+  ライセンスがある（辞書とモデルは `app/src/main/assets/yomi/NOTICE.txt`。
+  アプリの「読み間違いを直す」の一番下からも読める）。
 - 本アプリは非公式の個人開発アプリであり、VOICEVOX公式・
   ずんだもん公式とは無関係。アプリ名や表示で公式と誤認させないこと。
 

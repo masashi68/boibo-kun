@@ -154,7 +154,7 @@ class TextPlayer {
 
     private String voiceKey(String sentence, int speechRate, VoiceTuning tuning) {
         return speechRate + "|" + VoicePrefs.selectedEntry(context).styleId
-                + "|" + tuning.key() + "|" + sentence;
+                + "|" + tuning.key() + "|" + YomiDict.revision() + "|" + sentence;
     }
 
     /** 今の再生の全文を合成に出し終えていたら、先読みを合成に出す。 */

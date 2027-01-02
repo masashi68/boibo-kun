@@ -56,6 +56,20 @@
             android:windowSoftInputMode="stateHidden|adjustResize" />
 
         <activity
+            android:name=".YomiActivity"
+            android:exported="false"
+            android:label="読み間違いを直す"
+            android:theme="@style/AppTheme"
+            android:windowSoftInputMode="stateHidden|adjustResize" />
+
+        <activity
+            android:name=".YomiEditActivity"
+            android:exported="false"
+            android:label="言葉を登録"
+            android:theme="@style/AppTheme"
+            android:windowSoftInputMode="stateHidden|adjustResize" />
+
+        <activity
             android:name=".DiagActivity"
             android:exported="false"
             android:label="診断"
