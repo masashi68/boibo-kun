@@ -27,6 +27,7 @@ public class DiagActivity extends BaseActivity {
     private TextView talk;
     private TextView play;
     private TextView skip;
+    private TextView reader;
     private TextView synth;
     private TestSpeaker speaker;
 
@@ -47,6 +48,7 @@ public class DiagActivity extends BaseActivity {
         talk = section(log, "トーク名判定（直近5行）");
         play = section(log, "Muse再生開始（直近10行）");
         skip = section(log, "Museで読まなかった文（直近6行）");
+        reader = section(log, "小説アプリなどからの読み上げ（直近5回、単位はミリ秒）");
         synth = section(log, "声の合成");
 
         LinearLayout tools = Ui.card(body, "調べるとき");
@@ -111,6 +113,8 @@ public class DiagActivity extends BaseActivity {
         talk.setText(log(d.getString(SelectionReadService.DIAG_TALK_LOG_KEY, ""), NONE));
         play.setText(log(d.getString(SelectionReadService.DIAG_PLAY_LOG_KEY, ""), NONE));
         skip.setText(log(d.getString(SelectionReadService.DIAG_SKIP_LOG_KEY, ""), NONE));
+        reader.setText(log(getSharedPreferences("diag", MODE_PRIVATE)
+                .getString(BoiboTtsService.TTS_LOG_KEY, ""), NONE));
         synth.setText(log(synthText(), ""));
         speaker.setIdleText("テスト読み上げ（" + VoicePrefs.speedPercent(this) + "%）");
     }

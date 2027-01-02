@@ -21,6 +21,7 @@ import java.util.Map;
 import java.util.UUID;
 
 import jp.hiroshiba.voicevoxcore.AccelerationMode;
+import jp.hiroshiba.voicevoxcore.AudioFeature;
 import jp.hiroshiba.voicevoxcore.AudioQuery;
 import jp.hiroshiba.voicevoxcore.OnExistingVoiceModelId;
 import jp.hiroshiba.voicevoxcore.blocking.Onnxruntime;
@@ -36,6 +37,8 @@ final class VoicevoxEngine {
     private static final String TAG = "BoiboKun";
     static final int STYLE_ID = 3; // ずんだもん ノーマル
     static final int SAMPLE_RATE = 24000;
+    /** 疑問文の語尾を上げるか。丸ごと作るときと少しずつ作るときで揃える。 */
+    private static final boolean INTERROGATIVE_UPSPEAK = false;
 
     private static VoicevoxEngine instance;
     private final Synthesizer synthesizer;
@@ -152,16 +155,19 @@ final class VoicevoxEngine {
                 .cpuNumThreads(cpuThreads)
                 .build();
         VoicevoxEngine engine = new VoicevoxEngine(synth, context);
-        engine.loadModelFile(VoiceCatalog.BUNDLED_FILE);
-        // 選択中の声がダウンロード済みなら最初からそちらを読み込む
+        // 選択中の声だけを読み込む。同梱の声は、使うときに読み込めば足りる
+        // （両方読むと、アプリが起きた直後の読み始めがその分遅れる）
         VoiceCatalog.Entry selected = VoicePrefs.selectedEntry(context);
-        if (!VoiceCatalog.BUNDLED_FILE.equals(selected.file)
-                && VoicePrefs.isDownloaded(context, selected)) {
+        if (VoicePrefs.isDownloaded(context, selected)) {
             try {
                 engine.ensureEntryLoaded(selected);
             } catch (Exception e) {
+                if (VoiceCatalog.BUNDLED_FILE.equals(selected.file)) throw e;
                 Log.e(TAG, "selected voice load failed, fallback to bundled", e);
             }
+        }
+        if (engine.loadedModels.isEmpty()) {
+            engine.loadModelFile(VoiceCatalog.BUNDLED_FILE);
         }
         Log.i(TAG, "synthesizer ready cpuThreads=" + cpuThreads);
         return engine;
@@ -215,14 +221,72 @@ final class VoicevoxEngine {
      * @param pitch      Android TTS のピッチ (100 = 標準)
      */
     synchronized byte[] synthesizePcm(String text, int speechRate, int pitch) throws Exception {
-        // 選択中の声を毎回確認し、変更されていたらモデルを切り替える。
-        // 未ダウンロードなら同梱ずんだもんにフォールバックする。
+        return synthesizePcmForEntry(text, speechRate, pitch, usableEntry());
+    }
+
+    /**
+     * 選択中の声。毎回確認し、変更されていたら次の文から切り替える。
+     * 未ダウンロードなら同梱ずんだもんにフォールバックする。
+     */
+    private VoiceCatalog.Entry usableEntry() {
         VoiceCatalog.Entry entry = VoicePrefs.selectedEntry(appContext);
         if (!VoicePrefs.isDownloaded(appContext, entry)) {
             Log.w(TAG, "selected voice not downloaded: " + entry.file + ", fallback");
             entry = VoiceCatalog.findByStyleId(STYLE_ID);
         }
-        return synthesizePcmForEntry(text, speechRate, pitch, entry);
+        return entry;
+    }
+
+    /** 抑揚まで決めた1文。render で好きな長さずつ音にできる。 */
+    static final class Speech {
+        final int frames;
+        private final AudioFeature feature;
+        private final VoiceCatalog.Entry entry;
+        private final int chars;
+        private final int rate;
+        private long workNs;
+
+        private Speech(AudioFeature feature, VoiceCatalog.Entry entry, int chars, int rate) {
+            this.feature = feature;
+            this.entry = entry;
+            this.chars = chars;
+            this.rate = rate;
+            frames = feature.length();
+        }
+    }
+
+    /** 1文の抑揚を決め、音にする直前まで作る（丸ごと合成するよりずっと軽い）。 */
+    synchronized Speech prepare(String text, int speechRate, int pitch) throws Exception {
+        long t0 = System.nanoTime();
+        VoiceCatalog.Entry entry = usableEntry();
+        ensureEntryLoaded(entry);
+        AudioFeature feature = synthesizer.createAudioFeature(
+                createQuery(text, speechRate, pitch, entry), entry.styleId)
+                .interrogativeUpspeak(INTERROGATIVE_UPSPEAK).perform();
+        Speech speech = new Speech(feature, entry, text.length(), speechRate);
+        speech.workNs = System.nanoTime() - t0;
+        return speech;
+    }
+
+    /**
+     * from から to の手前までのフレームを PCM 16bit mono 24kHz にする。
+     * つなげると、synthesizePcm で丸ごと作ったものと同じ音になる。
+     * かかった時間（ほかの読み上げの合成待ちは含まない）を pace に覚えさせる。
+     */
+    synchronized byte[] render(Speech speech, int from, int to, SpeechPace pace)
+            throws Exception {
+        // 文の途中で声の選択や試聴が割り込んでも、その文は元の声で読み終える
+        ensureEntryLoaded(speech.entry);
+        long t0 = System.nanoTime();
+        byte[] pcm = synthesizer.render(speech.feature.slice(from, to));
+        long ns = System.nanoTime() - t0;
+        pace.record(to - from, ns / 1e6);
+        speech.workNs += ns;
+        if (to == speech.frames) {
+            recordSynth(speech.chars, speech.workNs / 1_000_000,
+                    speech.frames * SpeechPace.FRAME_MS / 1000, speech.rate);
+        }
+        return pcm;
     }
 
     /**
@@ -235,7 +299,18 @@ final class VoicevoxEngine {
         long t0 = System.nanoTime();
         int styleId = entry.styleId;
         ensureEntryLoaded(entry);
-        AudioQuery query = synthesizer.createAudioQuery(text, styleId);
+        AudioQuery query = createQuery(text, speechRate, pitch, entry);
+        byte[] wav = synthesizer.synthesis(query, styleId)
+                .interrogativeUpspeak(INTERROGATIVE_UPSPEAK).perform();
+        byte[] pcm = extractPcm(wav);
+        recordSynth(text.length(), (System.nanoTime() - t0) / 1_000_000,
+                pcm.length / 2.0 / SAMPLE_RATE, speechRate);
+        return pcm;
+    }
+
+    private AudioQuery createQuery(String text, int speechRate, int pitch,
+                                   VoiceCatalog.Entry entry) throws Exception {
+        AudioQuery query = synthesizer.createAudioQuery(text, entry.styleId);
         double speed = speechRate / 100.0;
         if (speed < 0.5) speed = 0.5;
         // 上限は画面設定の最大300%に合わせる。VOICEVOX CORE 0.17.3 の
@@ -252,27 +327,27 @@ final class VoicevoxEngine {
         query.postPhonemeLength = 0.03;
         query.outputSamplingRate = SAMPLE_RATE;
         query.outputStereo = false;
-        byte[] wav = synthesizer.synthesis(query, styleId).perform();
-        byte[] pcm = extractPcm(wav);
-        long synthMs = (System.nanoTime() - t0) / 1_000_000;
-        double audioSec = pcm.length / 2.0 / SAMPLE_RATE;
+        return query;
+    }
+
+    /** 診断用に、1文の合成の実績を残す。 */
+    private void recordSynth(int chars, long synthMs, double audioSec, int speechRate) {
         double rtf = audioSec > 0 ? (synthMs / 1000.0) / audioSec : -1;
         lastSynthMs = synthMs;
         lastAudioSec = audioSec;
         lastRtf = rtf;
-        lastChars = text.length();
+        lastChars = chars;
         Log.i(TAG, String.format(java.util.Locale.US,
                 "synth chars=%d synthMs=%d audioSec=%.2f RTF=%.2f rate=%d",
-                text.length(), synthMs, audioSec, rtf, speechRate));
+                chars, synthMs, audioSec, rtf, speechRate));
         SharedPreferences prefs = appContext.getSharedPreferences("diag", Context.MODE_PRIVATE);
         prefs.edit()
                 .putLong("lastSynthMs", synthMs)
                 .putFloat("lastAudioSec", (float) audioSec)
                 .putFloat("lastRtf", (float) rtf)
-                .putInt("lastChars", text.length())
+                .putInt("lastChars", chars)
                 .putInt("cpuThreads", cpuThreads)
                 .apply();
-        return pcm;
     }
 
     /** WAV の data チャンクを取り出す。 */

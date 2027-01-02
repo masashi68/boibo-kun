@@ -6,8 +6,10 @@ TextPlayer は Android スタブと一緒に実コードをコンパイルして
 試聴切り替え・フォーカス失敗を実際に動かす。さらに
 SelectionReadService 本体を Android スタブ＋仮想時計
 （tests/service/）で動かし、キュー・ウォッチドッグ・LINE判定の
-実経路を通すシナリオテストを実行する。画面（tests/ui/）は、状態の
-言葉とキャラ検索のほか、画面の登録漏れと版の番号の食い違いを調べる。
+実経路を通すシナリオテストを実行する。TTSエンジン（tests/tts/）は、
+Androidが音を受け取って鳴らす動きの代わりを置いて実コードを動かす。
+画面（tests/ui/）は、状態の言葉とキャラ検索のほか、画面の登録漏れと
+版の番号の食い違いを調べる。
 使い方: python3 tests/run-tests.py
 """
 import re, subprocess, sys, tempfile, os, shutil, glob
@@ -666,6 +668,17 @@ with tempfile.TemporaryDirectory() as d:
                 sources.append(os.path.relpath(os.path.join(root, f), sd))
     subprocess.run([JAVAC, "-encoding", "UTF-8"] + sources, cwd=sd, check=True)
     subprocess.run([JAVA, "jp.boibokun.tts.ServiceTest"], cwd=sd, check=True)
+
+    # ---- TTSエンジン（小説アプリなどからの読み上げ）の実動テスト ----
+    td = os.path.join(d, "tts")
+    shutil.copytree(os.path.join(ROOT, "tests", "tts"), td)
+    for name in ["BoiboTtsService.java", "SpeechStream.java", "SpeechPace.java"]:
+        shutil.copy(os.path.join(ROOT, JAVA_DIR, name),
+                    os.path.join(td, "jp/boibokun/tts", name))
+    sources = [os.path.relpath(p, td) for p in
+               glob.glob(os.path.join(td, "**", "*.java"), recursive=True)]
+    subprocess.run([JAVAC, "-encoding", "UTF-8"] + sources, cwd=td, check=True)
+    subprocess.run([JAVA, "jp.boibokun.tts.TtsTest"], cwd=td, check=True)
 
     # ---- 画面の言葉とキャラ検索 ----
     ud = os.path.join(d, "ui")

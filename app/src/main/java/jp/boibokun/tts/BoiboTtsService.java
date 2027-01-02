@@ -1,5 +1,6 @@
 package jp.boibokun.tts;
 
+import android.content.SharedPreferences;
 import android.media.AudioFormat;
 import android.speech.tts.SynthesisCallback;
 import android.speech.tts.SynthesisRequest;
@@ -15,17 +16,26 @@ import java.util.Locale;
 import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
-import java.util.concurrent.Future;
 
 /**
  * Android システムTTSエンジン「読み上げボイボ君」。
- * 文分割して、送出中に次文を先読み合成する。
+ * 文を作り終えるのを待たず、できた分から鳴らす（SpeechStream）。鳴らしている
+ * 間に続きと次の文を作る。
  */
 public class BoiboTtsService extends TextToSpeechService {
     private static final String TAG = "BoiboKun";
     static final String VOICE_NAME = "ja-jp-x-boibokun";
 
+    /** 診断に残す、直近の依頼の数。 */
+    private static final int LOG_LINES = 5;
+    static final String TTS_LOG_KEY = "ttsLog";
+
     private volatile boolean stopRequested = false;
+    private volatile SpeechStream current;
+    /** 端末が音を作る速さ。アプリが起き直しても前回の値から始める。 */
+    private SpeechPace pace;
+    /** 前の依頼の音が鳴り終わる見込みの時刻（ナノ秒）。0なら鳴っていない。 */
+    private long playEndNs;
     private final ExecutorService synthExecutor = Executors.newSingleThreadExecutor(r -> {
         Thread t = new Thread(r, "boibokun-synth");
         t.setDaemon(true);
@@ -106,6 +116,8 @@ public class BoiboTtsService extends TextToSpeechService {
     @Override
     protected void onStop() {
         stopRequested = true;
+        SpeechStream stream = current;
+        if (stream != null) stream.cancel();
     }
 
     private static volatile long lastRequestDoneAtMs = -1;
@@ -137,44 +149,109 @@ public class BoiboTtsService extends TextToSpeechService {
         // 先に start してから初期化を待つ。初期化（展開含む）に時間が
         // かかっても、クライアント側で無応答タイムアウトにならないように。
         callback.start(VoicevoxEngine.SAMPLE_RATE, AudioFormat.ENCODING_PCM_16BIT, 1);
+        SpeechStream stream = null;
+        long engineMs = -1;
+        long firstAudioMs = -1;
         try {
             VoicevoxEngine engine = VoicevoxEngine.get(this);
-            int maxBuffer = Math.max(1024, callback.getMaxBufferSize());
+            engineMs = System.currentTimeMillis() - requestStartMs;
+            SharedPreferences diag = getSharedPreferences("diag", MODE_PRIVATE);
+            if (pace == null) pace = new SpeechPace(diag.getFloat("msPerFrame", 0));
+            stream = new SpeechStream(sentences, pace, carriedMs());
+            current = stream;
+            // current に入れる前に止められていたら、ここで気づく
+            if (stopRequested) stream.cancel();
+            SpeechStream job = stream;
+            synthExecutor.execute(() -> job.produce(maker(engine, speechRate, pitch)));
 
-            // 先読み: 次文の合成を別スレッドで進めながら現在文を送出する
-            Future<byte[]> next = submitSynth(engine, sentences.get(0), speechRate, pitch);
-            for (int i = 0; i < sentences.size(); i++) {
-                if (stopRequested) {
-                    next.cancel(false);
-                    break;
-                }
-                byte[] pcm = next.get();
-                if (i + 1 < sentences.size() && !stopRequested) {
-                    next = submitSynth(engine, sentences.get(i + 1), speechRate, pitch);
-                }
-                int offset = 0;
-                while (offset < pcm.length && !stopRequested) {
+            int maxBuffer = Math.max(1024, callback.getMaxBufferSize());
+            byte[] pcm;
+            while ((pcm = stream.take()) != null) {
+                for (int offset = 0; offset < pcm.length; offset += maxBuffer) {
                     int len = Math.min(maxBuffer, pcm.length - offset);
-                    int result = callback.audioAvailable(pcm, offset, len);
-                    if (result != TextToSpeech.SUCCESS) {
-                        stopRequested = true;
+                    if (callback.audioAvailable(pcm, offset, len)
+                            != TextToSpeech.SUCCESS) {
+                        stream.cancel();
                         break;
                     }
-                    offset += len;
+                    if (firstAudioMs < 0) {
+                        firstAudioMs = System.currentTimeMillis() - requestStartMs;
+                        // 長い依頼は終わるまで時間がかかるので、鳴った時点で残す
+                        recordStart(requestStartMs, text.length(), sentences.size(),
+                                gapMs, firstAudioMs, engineMs, stream, false);
+                    }
                 }
             }
             callback.done();
+            diag.edit().putFloat("msPerFrame", (float) pace.cost()).apply();
         } catch (Exception e) {
             Log.e(TAG, "synthesis failed", e);
+            if (stream != null) stream.cancel();
             callback.error();
         } finally {
+            current = null;
+            playEndNs = stream == null ? 0
+                    : System.nanoTime() + (long) (stream.leftMs() * 1e6);
             lastRequestDoneAtMs = System.currentTimeMillis();
+            recordStart(requestStartMs, text.length(), sentences.size(),
+                    gapMs, firstAudioMs, engineMs, stream, firstAudioMs >= 0);
         }
     }
 
-    private Future<byte[]> submitSynth(VoicevoxEngine engine, String sentence,
-                                       int speechRate, int pitch) {
-        return synthExecutor.submit(() -> engine.synthesizePcm(sentence, speechRate, pitch));
+    /**
+     * 前の依頼の音がまだ鳴っている見込みの時間（ミリ秒）。アプリが次の文を
+     * 先に頼んでくる場合、その間に長めに作れる。Androidが先に受け取る音は
+     * 1秒に満たないので、それ以上は見込まない。
+     */
+    private double carriedMs() {
+        return Math.max(0, Math.min(800, (playEndNs - System.nanoTime()) / 1e6));
+    }
+
+    private SpeechStream.Maker<VoicevoxEngine.Speech> maker(
+            VoicevoxEngine engine, int speechRate, int pitch) {
+        return new SpeechStream.Maker<>() {
+            @Override
+            public VoicevoxEngine.Speech prepare(String sentence) throws Exception {
+                return engine.prepare(sentence, speechRate, pitch);
+            }
+
+            @Override
+            public int frames(VoicevoxEngine.Speech speech) {
+                return speech.frames;
+            }
+
+            @Override
+            public byte[] render(VoicevoxEngine.Speech speech, int from, int to)
+                    throws Exception {
+                return engine.render(speech, from, to, pace);
+            }
+        };
+    }
+
+    /**
+     * 診断: 読み始めまでの時間と内訳。本文は残さない。
+     *
+     * @param update 同じ依頼の行を、終わったときの内容に書き換える
+     */
+    private void recordStart(long startMs, int chars, int sentences, long gapMs,
+                             long firstAudioMs, long engineMs, SpeechStream stream,
+                             boolean update) {
+        String line = String.format(Locale.US, "%tT %d字・%d文 %s（準備%d・抑揚%d・最初の音%d）"
+                        + " 途切れ%d 前の依頼から%dms",
+                startMs, chars, sentences,
+                firstAudioMs < 0 ? "音が出る前に終了" : "読み始めまで" + firstAudioMs + "ms",
+                engineMs, stream == null ? -1 : stream.prepareMs,
+                stream == null ? -1 : stream.firstRenderMs,
+                stream == null ? 0 : stream.gaps, gapMs);
+        Log.i(TAG, "tts " + line);
+        SharedPreferences diag = getSharedPreferences("diag", MODE_PRIVATE);
+        StringBuilder log = new StringBuilder(line);
+        String[] old = diag.getString(TTS_LOG_KEY, "").split("\n");
+        int skip = update ? 1 : 0;
+        for (int i = skip; i < old.length && i - skip < LOG_LINES - 1; i++) {
+            if (!old[i].isEmpty()) log.append('\n').append(old[i]);
+        }
+        diag.edit().putString(TTS_LOG_KEY, log.toString()).apply();
     }
 
     /**
